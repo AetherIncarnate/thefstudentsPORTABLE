@@ -16,7 +16,8 @@ class ReRankConfig:
     # Satisfaction and expected value are deliberately weighted above raw clicks.
     surface_weights: Mapping[str, Mapping[str, float]] = field(default_factory=lambda: {
         "home": {"pctr": 0.05, "watch_time": 0.27, "completion": 0.10,
-                 "like_share": 0.20, "survey_score": 0.30, "negative_feedback": -0.55},
+                 "like_share": 0.20, "survey_score": 0.30, "negative_feedback": -0.55,
+                 "co_watch_affinity": 0.45},
         "up_next": {"pctr": 0.04, "watch_time": 0.28, "completion": 0.12,
                     "like_share": 0.18, "survey_score": 0.27, "negative_feedback": -0.60,
                     "current_video_similarity": 0.17, "co_watch_affinity": 0.16},

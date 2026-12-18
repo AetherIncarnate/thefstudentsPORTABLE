@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -24,11 +25,25 @@ class SessionEvent(BaseModel):
     video_id: int = Field(gt=0)
     action: Literal["watch", "skip", "like", "dislike"] = "watch"
 
+class EventItem(BaseModel):
+    event_type: Literal["impression", "click", "heartbeat", "pause", "seek", "complete", "not_interested", "dont_recommend_channel"]
+    video_id: int = Field(gt=0)
+    occurred_at: float | None = None
+    slot_position: int | None = Field(default=None, ge=0)
+    watch_seconds: float = Field(default=0, ge=0)
+    creator_id: int | None = None
+    surface: str = "home"
+
+class EventBatch(BaseModel):
+    user_id: int = Field(ge=0, lt=1000)
+    events: list[EventItem] = Field(min_length=1, max_length=100)
+
 class RecommendRequest(BaseModel):
     user_id: int = Field(default=1, ge=0)
     count: int = Field(default=10, ge=1, le=50)
     surface: Literal["home", "up_next", "shorts"] = "home"
     device_type: str = "desktop"
+    current_video_id: int | None = Field(default=None, gt=0)
     session_events: list[SessionEvent] = Field(default_factory=list, max_length=10)
     liked_video_ids: list[int] = Field(default_factory=list)
     disliked_video_ids: list[int] = Field(default_factory=list)
@@ -50,6 +65,7 @@ class RecommendResponse(BaseModel):
 
 # Mock Redis state is explicitly bounded to a single-process local demo.
 MOCK_REDIS: dict[int, dict[str, list[int]]] = {}
+MOCK_EVENTS: list[dict[str, object]] = []
 NOW = datetime.now(timezone.utc)
 CATALOG = [VideoFeatures(i, (i % 9) + 1, (i % 6) + 1, 90 + i * 7,
                          NOW - timedelta(hours=(i * 13) % 160), quality_score=0.35 + (i % 6) * 0.1)
@@ -66,6 +82,32 @@ AUDIENCE_SALT = os.getenv("AUDIENCE_POCKET_SALT", "local-demo")
 def health() -> dict[str, str]:
     return {"status": "ok", "mode": "synthetic-reference"}
 
+@app.post("/events")
+def ingest_events(batch: EventBatch) -> dict[str, int]:
+    """Accept batched first-party telemetry and update the bounded mock session store."""
+    state = MOCK_REDIS.setdefault(batch.user_id, {"video_ids": [], "actions": [], "blocked_creator_ids": [], "not_interested_video_ids": []})
+    for event in batch.events:
+        row = event.model_dump() if hasattr(event, "model_dump") else event.dict()
+        row["user_id"] = batch.user_id
+        MOCK_EVENTS.append(row)
+        if event.event_type in {"click", "heartbeat", "complete"}:
+            action = "like" if event.event_type == "complete" else "watch"
+            if event.video_id in CATALOG_BY_ID:
+                state["video_ids"].append(event.video_id)
+                state["actions"].append(action)
+        elif event.event_type == "not_interested":
+            if event.video_id not in state["not_interested_video_ids"]:
+                state["not_interested_video_ids"].append(event.video_id)
+        elif event.event_type == "dont_recommend_channel" and event.creator_id:
+            if event.creator_id not in state["blocked_creator_ids"]:
+                state["blocked_creator_ids"].append(event.creator_id)
+        # Keep only the most recent 10 sequence elements and bounded feedback lists.
+    state["video_ids"] = state["video_ids"][-10:]
+    state["actions"] = state["actions"][-10:]
+    state["not_interested_video_ids"] = state["not_interested_video_ids"][-500:]
+    state["blocked_creator_ids"] = state["blocked_creator_ids"][-200:]
+    return {"accepted": len(batch.events), "session_events": len(state["video_ids"])}
+
 @app.post("/recommend", response_model=RecommendResponse)
 def recommend(request: RecommendRequest) -> RecommendResponse:
     started = time.perf_counter()
@@ -75,20 +117,37 @@ def recommend(request: RecommendRequest) -> RecommendResponse:
     cached = MOCK_REDIS.get(request.user_id, {})
     events = request.session_events[-10:]
     if not events and cached.get("video_ids"):
-        events = [SessionEvent(video_id=v, action="watch") for v in cached["video_ids"][-10:]]
-    MOCK_REDIS[request.user_id] = {"video_ids": [e.video_id for e in events]}
+        actions = cached.get("actions", [])
+        events = [SessionEvent(video_id=v, action=actions[i] if i < len(actions) else "watch")
+                  for i, v in enumerate(cached["video_ids"][-10:])]
+    if request.current_video_id in CATALOG_BY_ID and (not events or events[-1].video_id != request.current_video_id):
+        events = (events + [SessionEvent(video_id=request.current_video_id, action="watch")])[-10:]
+    MOCK_REDIS[request.user_id] = {"video_ids": [e.video_id for e in events],
+                                   "actions": [e.action for e in events],
+                                   "not_interested_video_ids": cached.get("not_interested_video_ids", []),
+                                   "blocked_creator_ids": cached.get("blocked_creator_ids", [])}
     action_ids = [{"watch": 1, "skip": 2, "like": 3, "dislike": 4}[e.action] for e in events]
     user = UserFeatures(user_id=request.user_id + 1,
                         history_video_ids=tuple(e.video_id for e in events if e.action in {"watch", "like"}),
                         liked_video_ids=tuple(request.liked_video_ids),
                         disliked_video_ids=tuple(request.disliked_video_ids),
-                        not_interested_video_ids=tuple(request.not_interested_video_ids),
-                        blocked_creator_ids=tuple(request.blocked_creator_ids),
+                        not_interested_video_ids=tuple(set(request.not_interested_video_ids) | set(cached.get("not_interested_video_ids", []))),
+                        blocked_creator_ids=tuple(set(request.blocked_creator_ids) | set(cached.get("blocked_creator_ids", []))),
                         session_video_ids=tuple(e.video_id for e in events),
                         session_action_ids=tuple(action_ids), session_depth=len(events))
     user_vector = encode_user(TOWER, user)
     candidates = generate_candidates(user, user_vector, INDEX, CATALOG_BY_ID,
                                      top_k=100, exploration_k=20)
+    session_categories = [CATALOG_BY_ID[v].category_id for v in user.session_video_ids if v in CATALOG_BY_ID]
+    if session_categories:
+        # Explicit context affinity feature makes the session signal testable and
+        # useful even before this synthetic demo has learned collaborative weights.
+        from collections import Counter
+        counts = Counter(session_categories)
+        total = max(1, len(session_categories))
+        candidates = [replace(c, video=replace(c.video, co_watch_affinity=counts[c.video.category_id] / total,
+                                                current_video_similarity=counts[c.video.category_id] / total))
+                      for c in candidates]
     context = RequestContext(device_type=request.device_type, session_depth=len(events), surface=request.surface)
     if candidates:
         batch = torch.tensor([ranking_feature_vector(user, c.video, context, c.retrieval_score)

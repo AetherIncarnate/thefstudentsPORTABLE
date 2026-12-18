@@ -1,0 +1,27 @@
+name: Recommender tests
+
+on:
+  push:
+    paths:
+      - "video_recommender/**"
+      - ".github/workflows/recommender-tests.yml"
+  pull_request:
+    paths:
+      - "video_recommender/**"
+      - ".github/workflows/recommender-tests.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: video_recommender/requirements.txt
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r video_recommender/requirements.txt
+      - run: python -m compileall -q video_recommender
+      - run: python -m unittest discover -s video_recommender/tests -v
