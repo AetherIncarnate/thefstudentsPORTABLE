@@ -30,7 +30,7 @@
 
   function emptyProfile() {
     return { version: 1, catalog: {}, events: [], impressions: {}, beta: {}, session: [],
-      notInterested: [], disliked: [], blockedCreators: [], likes: [], searches: [], updatedAt: Date.now() };
+      notInterested: [], disliked: [], blockedCreators: [], skippedIds: [], completedIds: [], likes: [], searches: [], updatedAt: Date.now() };
   }
   function safeClone(value) { return JSON.parse(JSON.stringify(value)); }
   function normalizedText(value) {
@@ -270,6 +270,8 @@
       if (this.profile.events.length > MAX_EVENTS) this.profile.events.splice(0, this.profile.events.length - MAX_EVENTS);
       if (type === "impression") this.profile.impressions[id] = (this.profile.impressions[id] || 0) + 1;
       if (type === "not_interested") this.profile.notInterested = [...new Set([...this.profile.notInterested, id])];
+      if (type === "skip") this.profile.skippedIds = [...new Set([...(this.profile.skippedIds || []), id])].slice(-5000);
+      if (type === "complete") this.profile.completedIds = [...new Set([...(this.profile.completedIds || []), id])].slice(-5000);
       if (type === "dislike") this.profile.disliked = [...new Set([...this.profile.disliked, id])];
       if (type === "undislike") this.profile.disliked = this.profile.disliked.filter(x => x !== id);
       if (type === "dont_recommend_channel" && creator) this.profile.blockedCreators = [...new Set([...this.profile.blockedCreators, creator])];
@@ -346,7 +348,7 @@
         incoming.searches = mergeRows(current.searches, incoming.searches, row => row.id || `${row.query}:${row.at}`);
         incoming.session = mergeRows(current.session, incoming.session, row => row.id || `${row.videoId}:${row.at}`);
         incoming.catalog = { ...(incoming.catalog || {}), ...(current.catalog || {}) };
-        for (const field of ["likes", "disliked", "notInterested", "blockedCreators"]) incoming[field] = [...new Set([...(incoming[field] || []), ...(current[field] || [])])];
+        for (const field of ["likes", "disliked", "notInterested", "blockedCreators", "skippedIds", "completedIds"]) incoming[field] = [...new Set([...(incoming[field] || []), ...(current[field] || [])])];
         incoming.impressions = { ...(incoming.impressions || {}), ...(current.impressions || {}) };
       }
       incoming.events = Array.isArray(incoming.events) ? incoming.events.slice(-MAX_EVENTS) : [];
@@ -364,7 +366,9 @@
         if (["skip", "bounce", "not_interested"].includes(event.type)) skipped.push({ item, weight: decay * (event.type === "not_interested" ? 2.5 : 0.9) });
       }
       for (const h of extra.history || []) {
-        const item = { ...h, id: h.videoId || h.id, title: h.title || h.name, channel: h.channel, channelId: h.channelId };
+        const stored = this.profile.catalog[String(h.videoId || h.id)] || {};
+        const item = { ...stored, ...h, id: h.videoId || h.id, title: h.title || h.name || stored.title, channel: h.channel || stored.channel, channelId: h.channelId || stored.channelId,
+          topicTags: [...new Set([...(stored.topicTags || []), ...(h.topicTags || [])])] };
         if (!validItem(item)) continue;
         const elapsed = Math.max(0, now - (h.updatedAt || h.lastWatchedAt || now));
         positive.push({ item, weight: Math.exp(-elapsed / (30 * DAY)) * Math.max(0.1, Math.min(1.5, Number(h.lastPosition || h.watchSeconds || 30) / Math.max(20, Number(h.duration || 120)))) });
@@ -424,7 +428,15 @@
       }
       const positiveVectors = signals.positive.map(signal => ({ ...signal, vector: vectorize([signal.item])[0] }));
       const skippedVectors = signals.skipped.map(signal => ({ ...signal, vector: vectorize([signal.item])[0] }));
-      const allIds = new Set([...(notInterested || []).map(String), ...(disliked || []).map(String), ...this.profile.notInterested, ...this.profile.disliked]);
+      const completedInHistory = (history || []).filter(row => {
+        if (!row) return false;
+        const duration = Number(row.duration || row.durationSec || 0), position = Number(row.lastPosition || row.position || 0);
+        return row.completed === true || duration > 0 && position / duration >= 0.95;
+      }).map(row => String(row.videoId || row.id || "")).filter(Boolean);
+      const completedEvents = this.profile.events.filter(event => event.type === "complete").map(event => String(event.videoId));
+      const skippedEvents = this.profile.events.filter(event => event.type === "skip").map(event => String(event.videoId));
+      const allIds = new Set([...(notInterested || []).map(String), ...(disliked || []).map(String), ...this.profile.notInterested, ...this.profile.disliked,
+        ...(this.profile.skippedIds || []), ...(this.profile.completedIds || []), ...completedInHistory, ...completedEvents, ...skippedEvents]);
       const blocked = new Set([...(blockedCreators || []).map(creatorId), ...this.profile.blockedCreators]);
       const session = this.profile.session.slice(-SESSION_LIMIT).map(e => this.profile.catalog[e.videoId]).filter(Boolean);
       const current = items.find(x => videoId(x) === String(currentVideoId)) || currentItem || this.profile.catalog[String(currentVideoId)];
@@ -491,9 +503,9 @@
         const queryRelevance = Math.max(0, Math.min(1, 0.55 * queryLexical + 0.45 * querySemantic));
         const satisfactionBoost = Math.max(-1, Math.min(1, satisfaction + (signals.liked.has(id) ? 0.45 : 0)));
         const topMatchedSignals = positiveVectors.map(signal => ({
-          label: signal.item.title || signal.item.channel || "Watched interest",
+          label: signal.item.topicTags?.length ? `${signal.item.title || "Watched video"} · transcript topics` : signal.item.title || signal.item.channel || "Watched interest",
           similarity: Math.max(cosine(titleVec, signal.vector), creator && creator === creatorId(signal.item) ? 0.35 : 0),
-          type: creator && creator === creatorId(signal.item) ? "creator" : "topic"
+          type: creator && creator === creatorId(signal.item) ? "creator" : signal.item.topicTags?.length ? "watched transcript" : "topic"
         })).filter(signal => signal.similarity > 0.05).sort((a, b) => b.similarity - a.similarity).slice(0, 3);
         if (queryText && queryRelevance > 0.05) topMatchedSignals.unshift({ label: String(queryText).slice(0, 100), similarity: queryRelevance, type: "search query" });
         const breakdown = {
@@ -526,6 +538,26 @@
       }
       return selected.map(row => ({ ...row.item, recommendationScore: row.score, recommendationExploration: row.exploration,
         recommendationSurface: surface, recommendationBreakdown: row.breakdown }));
+    }
+    async recordTranscriptTopics(item, cues, { source = "captions" } = {}) {
+      await this.ready;
+      const id = videoId(item);
+      if (!id || !Array.isArray(cues) || !cues.length) return [];
+      const ignored = new Set(["about", "after", "again", "also", "because", "been", "before", "being", "could", "from", "have", "into", "just", "more", "other", "over", "really", "should", "some", "than", "that", "their", "there", "these", "they", "this", "those", "through", "very", "what", "when", "where", "which", "while", "with", "would", "your"]);
+      const counts = new Map();
+      for (const cue of cues.slice(0, 12000)) {
+        const text = typeof cue === "string" ? cue : cue?.text;
+        for (const word of normalizedText(text).split(/\s+/)) {
+          if (word.length >= 4 && !ignored.has(word) && !/^\d+$/.test(word)) counts.set(word, (counts.get(word) || 0) + 1);
+        }
+      }
+      const topics = [...counts].filter(([, count]) => count >= 2).sort((a, b) => b[1] - a[1]).slice(0, 40).map(([word]) => word);
+      if (!topics.length) return [];
+      const previous = this.profile.catalog[id] || {};
+      this.profile.catalog[id] = { ...previous, ...item, id, topicTags: [...new Set([...(previous.topicTags || []), ...topics])].slice(0, 80),
+        transcriptTopicSource: String(source).slice(0, 40), transcriptTopicsUpdatedAt: this.clock() };
+      await this.persist();
+      return topics;
     }
     getProfile() { return safeClone(this.profile); }
   }
