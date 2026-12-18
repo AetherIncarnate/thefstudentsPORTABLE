@@ -5,6 +5,7 @@ on:
     paths:
       - "video_recommender/**"
       - "recommendation-engine.js"
+      - "embedding-worker.js"
       - "tests-js/**"
       - "index.html"
       - ".readme"
@@ -13,6 +14,7 @@ on:
     paths:
       - "video_recommender/**"
       - "recommendation-engine.js"
+      - "embedding-worker.js"
       - "tests-js/**"
       - "index.html"
       - ".readme"
@@ -36,5 +38,6 @@ jobs:
         with:
           node-version: "22"
       - run: node --check recommendation-engine.js
+      - run: node --check embedding-worker.js
       - run: node --test tests-js/*.test.js
       - run: python -m unittest discover -s video_recommender/tests -v
