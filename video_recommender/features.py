@@ -19,6 +19,9 @@ class UserFeatures:
     blocked_creator_ids: tuple[int, ...] = ()
     # (video_id, affinity) learned from co-watch/session transitions.
     co_watch_video_ids: tuple[tuple[int, float], ...] = ()
+    # Current-session events, oldest-to-newest; action ids: watch=1, skip=2, like=3, dislike=4.
+    session_video_ids: tuple[int, ...] = ()
+    session_action_ids: tuple[int, ...] = ()
     session_depth: int = 0
 
 

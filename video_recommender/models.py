@@ -33,12 +33,15 @@ class TwoTower(nn.Module):
         self.num_videos = num_videos
         self.max_history = max_history
         self.max_search_tokens = max_search_tokens
+        self.max_session_events = 10
         self.user_id_embedding = nn.Embedding(num_users + 1, embedding_dim, padding_idx=0)
         self.video_id_embedding = nn.Embedding(num_videos + 1, embedding_dim, padding_idx=0)
         self.creator_embedding = nn.Embedding(num_creators + 1, embedding_dim, padding_idx=0)
         self.category_embedding = nn.Embedding(num_categories + 1, embedding_dim, padding_idx=0)
         self.search_embedding = nn.Embedding(num_search_tokens + 1, embedding_dim, padding_idx=0)
-        user_input_dim = embedding_dim * 3 + 2  # user, pooled history, pooled search + lengths
+        self.session_action_embedding = nn.Embedding(5, embedding_dim, padding_idx=0)
+        self.session_encoder = nn.GRU(embedding_dim, embedding_dim, batch_first=True)
+        user_input_dim = embedding_dim * 4 + 3  # user, long-term history, search, session + lengths
         video_input_dim = embedding_dim * 3 + 2  # video, creator, category + duration, age
         self.user_tower = nn.Sequential(
             nn.Linear(user_input_dim, hidden_dim), nn.ReLU(), nn.Linear(hidden_dim, embedding_dim)
@@ -53,7 +56,12 @@ class TwoTower(nn.Module):
         return (embedding * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
 
     def encode_user(
-        self, user_ids: Tensor, history_video_ids: Tensor, search_token_ids: Tensor
+        self,
+        user_ids: Tensor,
+        history_video_ids: Tensor,
+        search_token_ids: Tensor,
+        session_video_ids: Tensor | None = None,
+        session_action_ids: Tensor | None = None,
     ) -> Tensor:
         history_video_ids = history_video_ids[:, : self.max_history]
         search_token_ids = search_token_ids[:, : self.max_search_tokens]
@@ -63,9 +71,26 @@ class TwoTower(nn.Module):
         search_pool = self._masked_mean(search_emb, search_token_ids)
         history_len = history_video_ids.ne(0).sum(dim=1, keepdim=True).float()
         search_len = search_token_ids.ne(0).sum(dim=1, keepdim=True).float()
+        if session_video_ids is None:
+            session_video_ids = user_ids.new_zeros((user_ids.shape[0], 0))
+        session_video_ids = session_video_ids[:, -self.max_session_events:]
+        if session_action_ids is None:
+            session_action_ids = torch.zeros_like(session_video_ids)
+        else:
+            session_action_ids = session_action_ids[:, -self.max_session_events:]
+        if session_video_ids.shape[1]:
+            session_len = session_video_ids.ne(0).sum(dim=1, keepdim=True).float()
+            session_input = self.video_id_embedding(session_video_ids) + self.session_action_embedding(session_action_ids)
+            session_output, _ = self.session_encoder(session_input)
+            last_index = (session_len.squeeze(1).long() - 1).clamp_min(0)
+            session_pool = session_output[torch.arange(user_ids.shape[0], device=user_ids.device), last_index]
+            session_pool = session_pool * session_len.gt(0).to(session_pool.dtype)
+        else:
+            session_len = history_len.new_zeros(history_len.shape)
+            session_pool = history_pool.new_zeros(history_pool.shape)
         vector = self.user_tower(
-            torch.cat((self.user_id_embedding(user_ids), history_pool, search_pool,
-                       torch.log1p(history_len), torch.log1p(search_len)), dim=1)
+            torch.cat((self.user_id_embedding(user_ids), history_pool, search_pool, session_pool,
+                       torch.log1p(history_len), torch.log1p(search_len), torch.log1p(session_len)), dim=1)
         )
         return F.normalize(vector, p=2, dim=1)
 

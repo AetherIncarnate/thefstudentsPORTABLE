@@ -77,6 +77,28 @@ python -m video_recommender.synthetic_demo
 
 The demo trains tiny models on **random synthetic data** to exercise the APIs, retrieves up to 500 candidates, runs masked multi-task loss, and prints Home / Up Next / Shorts examples. It does not learn meaningful user preferences or estimate calibrated business metrics.
 
+### Cold-start multimodal routing, exploration, and sessions
+
+`cold_start.MultimodalColdStartEncoder` fuses externally generated pretrained title/description/transcript embeddings with thumbnail embeddings, handling missing modalities and normalizing the result. Train its projection/alignment loss on warm videos, then add new-video vectors to a distinct FAISS index in the shared collaborative vector space; `generate_candidates(..., cold_start_index=...)` reserves candidate budget and tags source provenance. The demo deliberately does not download or ship pretrained weights. New items still pass quality, availability, block, and relevance checks before any exposure.
+
+`bandit.ThompsonSampler` maintains Beta-Bernoulli posteriors by audience pocket × video, ranks exploration candidates using sampled reward, limits impressions per pocket, and supports snapshot/restore for a Redis-backed state store. Pocket definitions should be coarse and privacy-safe (e.g. category × locale/device bucket), with global fallback for sparse pockets. Update delayed rewards from qualified watch/satisfaction and penalize dismissals; avoid treating a click as satisfaction. The reranker invokes it only for freshness- and relevance-qualified periodic exploration slots.
+
+Long-term history/search/user embeddings remain daily/offline features; `UserFeatures.session_video_ids` and `session_action_ids` carry up to the latest 10 events into a GRU session encoder. The online API demonstrates a mocked Redis session dictionary; production should replace it with a bounded Redis read/write and expire state quickly. Session actions encode watch, skip, like, and dislike, with explicit exclusions taking precedence.
+
+### Offline impression training pipeline and position bias
+
+`training_data.py` converts impression-level event CSVs joined to clicks, watch-time heartbeats, and dismissals into one row per exposed item. Required columns include user/video/session, event type, timestamp, and impression position; preferably provide a request ID and logged randomized examination propensity. Outcomes are delayed joins, missing outcomes remain unobserved, and dismissals become explicit negatives. The output supplies clipped inverse-propensity weights (`1 / propensity`) and a log-position feature. If logged propensities are unavailable, the module uses a clearly marked conservative position proxy; calibrate it from randomized position swaps rather than treating the proxy as causal truth. Weight losses by `ips_weight` or add a shallow position tower with randomized calibration; split chronologically, preserve exposure logs, and evaluate with counterfactual estimators plus randomized online experiments.
+
+Example conversion:
+
+```sh
+python -c 'from video_recommender.training_data import convert_csv; print(convert_csv("events.csv", "training.csv"))'
+```
+
+### Local API
+
+Install requirements, then run `uvicorn video_recommender.serve:app --host 0.0.0.0 --port 8000`. `POST /recommend` accepts a user ID, up to 10 session events, exclusions, surface, device, and count. It reads mocked Redis state, encodes the user, queries FAISS (or exact NumPy fallback), batch-runs the MMoE, reranks with business gates/diversity and the bandit, and returns per-request latency plus whether the configured 200 ms budget was exceeded. Set `RECOMMEND_LATENCY_BUDGET_MS` to override. The process reports overruns rather than guaranteeing a hard bound; real deployment needs load tests, timeouts, admission control, warmed models, production Redis/FAISS and telemetry.
+
 ### Model/serving caveats
 
 - The starter vocabularies use integer IDs, reserve zero for padding, and are intentionally small. Production requires stable ID/token maps, OOV handling, padding/truncation policy, normalization statistics, model registry, batched online inference, caching, ANN refreshes, and offline/online feature parity.

@@ -77,11 +77,17 @@ def encode_catalog(model: TwoTower, catalog: Sequence[VideoFeatures], device: st
 
 def encode_user(model: TwoTower, user: UserFeatures, device: str = "cpu") -> np.ndarray:
     # Zero is reserved for padding. Callers should map raw ids to bounded vocab ids.
+    session_ids = list(user.session_video_ids[-10:])
+    session_actions = list(user.session_action_ids[-10:])
+    if len(session_actions) != len(session_ids):
+        session_actions = [0] * len(session_ids)
     with torch.no_grad():
         vector = model.encode_user(
             user_ids=torch.tensor([user.user_id], dtype=torch.long, device=device),
             history_video_ids=torch.tensor([list(user.history_video_ids)], dtype=torch.long, device=device),
             search_token_ids=torch.tensor([list(user.search_token_ids)], dtype=torch.long, device=device),
+            session_video_ids=torch.tensor([session_ids], dtype=torch.long, device=device),
+            session_action_ids=torch.tensor([session_actions], dtype=torch.long, device=device),
         )
     return vector.cpu().numpy().astype(np.float32)
 
@@ -94,10 +100,13 @@ def generate_candidates(
     co_watch: Mapping[int, Sequence[tuple[int, float]]] | None = None,
     top_k: int = 500,
     exploration_k: int = 50,
+    cold_start_index: FaissVideoIndex | None = None,
 ) -> list[Candidate]:
     """Blend ANN retrieval with co-watch neighbors; filters explicit exclusions."""
     co_watch = co_watch or {}
     retrieved = index.search(user_vector, k=min(top_k, len(index.video_ids)))[0]
+    cold_retrieved = (cold_start_index.search(user_vector, k=min(exploration_k, len(cold_start_index.video_ids)))[0]
+                      if cold_start_index is not None else [])
     pool: dict[int, tuple[float, set[str]]] = {}
 
     def add(video_id: int, score: float, source: str) -> None:
@@ -114,6 +123,8 @@ def generate_candidates(
 
     for video_id, score in retrieved:
         add(video_id, score, "two_tower_ann")
+    for video_id, score in cold_retrieved:
+        add(video_id, score, "multimodal_cold_start")
     # Add co-watch neighbors from recent history; decay the signal by rank/affinity.
     seeds = list(user.history_video_ids[:10])
     seeds.extend(video_id for video_id, _ in sorted(user.co_watch_video_ids, key=lambda x: -x[1])[:5])

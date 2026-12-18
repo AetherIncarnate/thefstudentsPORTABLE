@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from math import log1p
 from typing import Mapping, Sequence
 
+from .bandit import ThompsonSampler
 from .features import Candidate, UserFeatures, VideoFeatures
 
 
@@ -32,6 +33,7 @@ class ReRankConfig:
     freshness_half_life_hours: float = 96.0
     max_candidates: int = 500
     watch_time_scale_seconds: float = 1800.0
+    min_exploration_relevance: float = 0.05
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,8 @@ class RankedVideo:
     predictions: Mapping[str, float]
     explanation: str
     explored: bool = False
+    retrieval_score: float = 0.0
+    retrieval_sources: tuple[str, ...] = ()
 
 
 def _freshness(video: VideoFeatures, config: ReRankConfig, now: datetime) -> float:
@@ -85,6 +89,8 @@ def rerank(
     surface: str = "home",
     config: ReRankConfig | None = None,
     now: datetime | None = None,
+    bandit: ThompsonSampler | None = None,
+    audience_pocket: str = "global",
 ) -> list[RankedVideo]:
     """Apply explicit negative suppression, surface weights, diversity and exploration."""
     config = config or ReRankConfig()
@@ -104,11 +110,16 @@ def rerank(
         if pred.get("negative_feedback", 0.0) >= config.max_negative_feedback:
             continue
         score = _scalar_score(video, pred, weights, config, now)
-        scored.append(RankedVideo(video, score, pred, "personalized ranking"))
+        scored.append(RankedVideo(video, score, pred, "personalized ranking", False,
+                                  float(candidate.retrieval_score), candidate.retrieval_sources))
     scored.sort(key=lambda row: row.score, reverse=True)
 
     # Fresh, quality-qualified candidates form a small exploration reservoir.
-    exploration = [row for row in scored if 0 < row.video.age_hours(now) <= config.max_exploration_age_hours]
+    exploration = [row for row in scored
+                   if 0 < row.video.age_hours(now) <= config.max_exploration_age_hours
+                   and (row.retrieval_score >= config.min_exploration_relevance
+                        or row.video.current_video_similarity >= config.min_exploration_relevance
+                        or row.video.co_watch_affinity >= config.min_exploration_relevance)]
     exploration.sort(key=lambda row: (row.video.quality_score, row.score), reverse=True)
     creators: dict[int, int] = {}
     selected: list[RankedVideo] = []
@@ -120,11 +131,20 @@ def rerank(
         chosen_index = -1
         within_diversity_window = len(selected) < config.creator_diversity_window
         if slot and within_diversity_window:
-            for fresh_row in exploration[explore_cursor:]:
-                explore_cursor += 1
-                if fresh_row in pending and creators.get(fresh_row.video.creator_id, 0) < config.max_creator_in_top20:
-                    chosen_index = pending.index(fresh_row)
-                    break
+            available = [row for row in exploration if row in pending
+                         and creators.get(row.video.creator_id, 0) < config.max_creator_in_top20]
+            if bandit is not None and available:
+                for video_id, _sample in bandit.rank(audience_pocket, [row.video.video_id for row in available]):
+                    row = next(item for item in available if item.video.video_id == video_id)
+                    if bandit.record_impression(audience_pocket, video_id):
+                        chosen_index = pending.index(row)
+                        break
+            else:
+                for fresh_row in exploration[explore_cursor:]:
+                    explore_cursor += 1
+                    if fresh_row in pending and creators.get(fresh_row.video.creator_id, 0) < config.max_creator_in_top20:
+                        chosen_index = pending.index(fresh_row)
+                        break
         if chosen_index < 0:
             limit = config.creator_diversity_window if within_diversity_window else len(pending)
             for i, row in enumerate(pending[:limit]):
@@ -142,5 +162,7 @@ def rerank(
         creators[row.video.creator_id] = creator_count + 1
         selected.append(RankedVideo(row.video, row.score, row.predictions,
                                     "fresh upload exploration" if slot and row in exploration else row.explanation,
-                                    explored=slot and row in exploration))
+                                    explored=slot and row in exploration,
+                                    retrieval_score=row.retrieval_score,
+                                    retrieval_sources=row.retrieval_sources))
     return selected
