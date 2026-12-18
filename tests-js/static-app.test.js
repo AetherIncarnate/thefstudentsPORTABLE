@@ -15,6 +15,13 @@ test('static HTML loads the local recommender and does not call recommendation A
   assert.match(html, /Piped \/ Invidious captions/);
   assert.match(html, /EXTRA_PLAYBACK_INVIDIOUS/);
   assert.match(html, /toggleNativePictureInPicture\(videoElRef\.current\)/);
+  assert.match(html, /discovery:v11/);
+  assert.match(html, /Array\.isArray\(cached\?\.feed\?\.videos\)/);
+  assert.match(html, /comments:v2:/);
+  assert.match(html, /fetchVideoCommentsUncached\(\{\.\.\.params,signal:undefined\}\)/);
+  assert.match(html, /function jsonRequestCacheTtl\(url\)/);
+  assert.match(html, /SHORT_JSON_CACHE\.set\(key,\{at:Date\.now\(\),ttl,data\}\)/);
+  assert.match(html, /if\(forceRefresh\)\{JSON_CACHE_EPOCH\+\+;SHORT_JSON_CACHE\.clear\(\);INFLIGHT_JSON\.clear\(\)\}/);
   assert.ok(fs.existsSync(require.resolve('../embedding-worker.js')));
   assert.doesNotMatch(html, /\/recommend(?:\?|"|`|\/)/);
   assert.doesNotMatch(html, /\/events(?:\?|"|`|\/)/);
