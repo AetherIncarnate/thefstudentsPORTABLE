@@ -26,23 +26,17 @@
     const seconds = Math.max(0, Math.floor((now - timestamp) / SECOND));
     const part = (count, unit) => `${count} ${unit}${count === 1 ? "" : "s"}`;
     if (seconds < 60) return `${part(seconds, "second")} ago`;
-    const units = seconds < 3600 ? [60, "minute"]
-      : seconds < 86400 ? [3600, "hour", 60, "minute"]
-      : seconds < 604800 ? [86400, "day", 3600, "hour"]
-      : seconds < 2629800 ? [604800, "week", 86400, "day"]
-      : seconds < 31557600 ? [2629800, "month", 86400, "day"]
-      : [31557600, "year", 2629800, "month"];
-    const [divisor, unit, subDivisor, subUnit] = units;
-    const count = Math.floor(seconds / divisor);
-    const remainder = subDivisor ? Math.floor(seconds % divisor / subDivisor) : 0;
-    return `${part(count, unit)}${remainder ? ` ${part(remainder, subUnit)}` : ""} ago`;
+    for (const [unit, divisor] of [["year", 31557600], ["month", 2629800], ["week", 604800], ["day", 86400], ["hour", 3600], ["minute", 60]]) {
+      if (seconds >= divisor) return `${part(Math.floor(seconds / divisor), unit)} ago`;
+    }
+    return `${part(seconds, "second")} ago`;
   }
 
   function nextUpdateDelay(value, now = Date.now()) {
     const timestamp = Date.parse(normalize(value, now));
     if (!Number.isFinite(timestamp)) return 60000;
     const ageSeconds = Math.max(0, (now - timestamp) / SECOND);
-    const stepSeconds = ageSeconds < 60 ? 1 : ageSeconds < 86400 ? 60 : ageSeconds < 604800 ? 3600 : ageSeconds < 31557600 ? 86400 : 2629800;
+    const stepSeconds = ageSeconds < 60 ? 1 : ageSeconds < 3600 ? 60 : ageSeconds < 86400 ? 3600 : ageSeconds < 604800 ? 86400 : ageSeconds < 2629800 ? 604800 : ageSeconds < 31557600 ? 2629800 : 31557600;
     const remainder = ageSeconds % stepSeconds;
     return Math.max(100, Math.ceil((stepSeconds - remainder) * SECOND));
   }
