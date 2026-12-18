@@ -79,6 +79,8 @@ test('profile persists in IndexedDB and falls back to localStorage', async () =>
   const first = new PortableRecommendationEngine({ store, random: () => 0.5 });
   await first.ready;
   await first.record('complete', video('real-youtube-id', 'Documentary oceans'), { watchSeconds: 900, slotPosition: 2 });
+  await store.writeEmbeddings({ 'real-youtube-id': [0.25, 0.75] });
+  assert.deepEqual(await store.readEmbeddings(['real-youtube-id']), { 'real-youtube-id': [0.25, 0.75] });
   const second = new PortableRecommendationEngine({ store, random: () => 0.5 });
   await second.ready;
   assert.equal(second.getProfile().events.at(-1).videoId, 'real-youtube-id');

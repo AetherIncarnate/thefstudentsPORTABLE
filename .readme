@@ -19,6 +19,7 @@ Static index.html + recommendation-engine.js
          └─ PortableRecommendations
               ├─ real video ID catalog observed by this browser
               ├─ TF-IDF word, word-bigram and character-trigram vectors
+              ├─ optional quantized MiniLM dense vectors in embedding-worker.js
               ├─ content / creator similarity retrieval
               ├─ long-term decayed preference profile
               ├─ last-ten-event session momentum
@@ -29,7 +30,7 @@ Static index.html + recommendation-engine.js
 
 ### Catalog and candidate retrieval
 
-There is no shipped synthetic catalog and no generated integer surrogate for a video's identity in the live engine. Candidates use the real IDs supplied by the active feed, related-video rail, search results, watch history, and imported local profile. The engine caches safe display metadata observed in the browser. For the available candidates it builds weighted word, bigram, and character-trigram vectors from title, description, topic/tag fields, and creator metadata. It scores cosine similarity and creator affinity against local interest and session items. This is a compact on-device content-retrieval index, not a claim that the browser has the complete YouTube catalog or YouTube's private embeddings.
+There is no shipped synthetic catalog and no generated integer surrogate for a video's identity in the live engine. Candidates use the real IDs supplied by the active feed, related-video rail, search results, watch history, and imported local profile. The engine caches safe display metadata observed in the browser. For available candidates it builds weighted word, bigram, and character-trigram vectors from title, description, topic/tag fields, and creator metadata. When a browser supports module workers, `embedding-worker.js` may lazily import Transformers.js from jsDelivr and quantized `Xenova/all-MiniLM-L6-v2` from its model host. It computes normalized dense vectors away from the UI thread and stores them in a separate IndexedDB object store. If Worker support, the CDN, model download, or inference is unavailable, that ranking request falls back to local lexical/tag similarity after a short bounded wait (up to 1.2 seconds); failed model state is cached by the worker for subsequent requests. The model and weights are not bundled with the HTML, so the semantic first-run path needs network access; lexical recommendations remain on-device/offline. It is not a claim that the browser has the complete YouTube catalog or YouTube's private embeddings.
 
 ### Ranking objectives and surfaces
 
@@ -42,6 +43,14 @@ There is no shipped synthetic catalog and no generated integer surrogate for a v
 
 The objective is intended as a transparent, tunable local ranking baseline. It is not a copy of YouTube's proprietary algorithm, and sparse local history naturally produces less personalized results. With sparse history, content similarity and a small uncertainty-based exploration term dominate; source order is retained only as a stable final tie-break.
 
+### Search, topic chips, and score transparency
+
+Search results are locally reranked using query TF-IDF relevance (plus dense query relevance when the worker has cached/loaded embeddings), then blended with channel/topic affinity, watch completion, likes, repeat watches, and negative-feedback penalties. The search box combines recent local searches with personalized topic and creator suggestions. Submitted search phrases are saved in the local profile only.
+
+The Home filter row includes All, New to you, Watched, the existing topic filters, and dynamic topic/creator chips derived from local history and likes. New to you filters out watched items and increases the uncertain/unwatched Thompson exploration component while retaining adjacent-topic affinity. Selecting a chip reranks or filters the current candidate set without a recommendation-server request.
+
+Settings includes **Show Recommendation Inspector**. When enabled, eligible Home/Search and Up Next cards show an expandable local explanation with semantic/tag similarity, query relevance, session momentum, creator affinity, satisfaction, exploration bonus, negative penalty, and the strongest matched local signals. The breakdown is explanatory evidence for this baseline, not a guarantee of causal attribution.
+
 ### Feedback and browser persistence
 
 Card impressions are recorded only after at least half of a card has remained visible for one second. Each impression stores its zero-based slot position and surface. Clicks, watch heartbeats, pauses, seeks, completions, likes, skips, bounces, and explicit negative-feedback actions update the local recommendation profile. Heartbeats are derived from the existing playback progress callbacks; exact playback position, duration, completion state, and watched seconds are also maintained by the app's library.
@@ -52,13 +61,14 @@ In Settings → **Portable Customization Pack**, users can export/import a JSON 
 
 ### Static deployment and offline behavior
 
-Vercel serves `index.html`, `recommendation-engine.js`, and other static files directly. `vercel.json` contains only client-side route rewrites so deep links such as `/watch`, `/channel/...`, `/playlist`, and `/shorts/...` resolve to the same HTML app. The live recommendation module makes **zero network requests**. No Vercel function, API route, proxy route, or hosted recommender is required. Existing public content-provider requests elsewhere in the app are unrelated to ranking and may be unavailable offline.
+Vercel serves `index.html`, `recommendation-engine.js`, `embedding-worker.js`, and other static files directly. `vercel.json` contains only client-side route rewrites so deep links such as `/watch`, `/channel/...`, `/playlist`, and `/shorts/...` resolve to the same HTML app. There are **zero recommendation-backend requests**: no `/recommend`, `/events`, Vercel function, API route, proxy route, or hosted ranking service. The optional semantic worker can download the model/runtime from its public CDN on first use; when that network path is offline or blocked, local TF-IDF ranking remains available. Existing public content-provider requests elsewhere in the app are unrelated to ranking and may be unavailable offline.
 
 ## Repository map
 
 - `index.html` — minified static application shell and UI bundle. It loads the local recommendation module, adapts Home and Up Next candidate lists, and logs local browser events.
-- `recommendation-engine.js` — readable, self-contained client engine, browser storage adapter, local feedback model, and profile export/import primitives. Also exports CommonJS for Node tests.
-- `tests-js/recommendation-engine.test.js` — Node tests for storage persistence/fallback, surface differentiation, and negative-feedback suppression.
+- `recommendation-engine.js` — readable, self-contained client engine, browser storage adapter, local feedback model, semantic-vector cache, topic/search helpers, score explanations, and profile export/import primitives. Also exports CommonJS for Node tests.
+- `embedding-worker.js` — optional module Web Worker for Transformers.js MiniLM embeddings; model-load/inference errors fall back to the engine's lexical ranker.
+- `tests-js/` — Node tests for IndexedDB/localStorage persistence, surface differentiation, search personalization, topic/autocomplete generation, negative suppression, embedding fallback, and static no-API wiring.
 - `.github/workflows/recommender-tests.yml` — JavaScript syntax/unit tests and the optional Python research-package tests.
 - `vercel.json` — static hosting route rewrites, not an API/backend configuration.
 - `video_recommender/` — offline educational Python models, feature contracts, FAISS retrieval, synthetic data/demo, and a reference API. These examples can help researchers compare server-side approaches, but none are required or invoked by the deployed browser app. Do not configure the static frontend to call `serve.py`.

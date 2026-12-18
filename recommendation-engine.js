@@ -12,8 +12,9 @@
   "use strict";
 
   const DB_NAME = "thefstudents-portable-recommendations";
-  const DB_VERSION = 1;
+  const DB_VERSION = 2;
   const STORE_NAME = "profile";
+  const SEMANTIC_STORE = "semantic-vectors";
   const PROFILE_KEY = "v1";
   const PROFILE_LOCAL_KEY = "thefstudents.recommendations.profile.v1";
   const MAX_EVENTS = 3000;
@@ -22,7 +23,7 @@
 
   function emptyProfile() {
     return { version: 1, catalog: {}, events: [], impressions: {}, beta: {}, session: [],
-      notInterested: [], disliked: [], blockedCreators: [], likes: [], updatedAt: Date.now() };
+      notInterested: [], disliked: [], blockedCreators: [], likes: [], searches: [], updatedAt: Date.now() };
   }
   function safeClone(value) { return JSON.parse(JSON.stringify(value)); }
   function normalizedText(value) {
@@ -64,6 +65,17 @@
     for (const [term, value] of small.vec) dot += value * (large.vec.get(term) || 0);
     return Math.max(0, Math.min(1, dot / (a.norm * b.norm)));
   }
+  function denseCosine(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || !a.length) return 0;
+    let dot = 0, an = 0, bn = 0;
+    for (let i = 0; i < a.length; i++) { const x = Number(a[i]) || 0, y = Number(b[i]) || 0; dot += x * y; an += x * x; bn += y * y; }
+    return an && bn ? Math.max(0, Math.min(1, dot / Math.sqrt(an * bn))) : 0;
+  }
+  function semanticText(item) {
+    return [item.title, item.name, item.description, item.channel, item.creator,
+      ...(Array.isArray(item.tags) ? item.tags : []), ...(Array.isArray(item.topicTags) ? item.topicTags : [])]
+      .filter(Boolean).join(". ").slice(0, 900);
+  }
   function creatorId(item) { return String(item.channelId || item.creatorId || item.channel || item.creator || "").trim().toLowerCase(); }
   function videoId(item) { return String(item.id || item.videoId || "").trim(); }
   function validItem(item) { return item && videoId(item) && (item.title || item.name || item.channel || item.tags); }
@@ -85,6 +97,43 @@
     return x + y ? x / (x + y) : 0.5;
   }
 
+  class BrowserSemanticProvider {
+    constructor({ workerFactory } = {}) { this.workerFactory = workerFactory; this.worker = null; this.pending = new Map(); this.sequence = 0; this.available = true; }
+    _getWorker() {
+      if (this.worker) return this.worker;
+      const factory = this.workerFactory || (() => {
+        if (typeof Worker === "undefined" || typeof location === "undefined") throw new Error("Web Worker unavailable");
+        return new Worker(new URL("./embedding-worker.js", location.href), { type: "module", name: "portable-video-embeddings" });
+      });
+      this.worker = factory();
+      this.worker.addEventListener("message", event => {
+        const task = this.pending.get(event.data?.requestId);
+        if (!task) return;
+        this.pending.delete(event.data.requestId);
+        if (event.data.unavailable) { this.available = false; task.reject(new Error(event.data.error || "Semantic model unavailable")); }
+        else task.resolve(event.data.vectors);
+      });
+      this.worker.addEventListener("error", error => {
+        this.available = false;
+        for (const task of this.pending.values()) task.reject(error);
+        this.pending.clear();
+      });
+      return this.worker;
+    }
+    embed(texts) {
+      if (!this.available) return Promise.reject(new Error("Semantic model unavailable"));
+      try {
+        const worker = this._getWorker(), requestId = ++this.sequence;
+        return new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => { this.pending.delete(requestId); reject(new Error("Embedding request timed out")); }, 30000);
+          this.pending.set(requestId, { resolve: value => { clearTimeout(timeout); resolve(value); },
+            reject: error => { clearTimeout(timeout); reject(error); } });
+          worker.postMessage({ requestId, texts });
+        });
+      } catch (error) { this.available = false; return Promise.reject(error); }
+    }
+  }
+
   class BrowserProfileStore {
     constructor(environment = globalThis) { this.env = environment; this.dbPromise = null; }
     open() {
@@ -94,6 +143,7 @@
         request.onupgradeneeded = () => {
           const db = request.result;
           if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME);
+          if (!db.objectStoreNames.contains(SEMANTIC_STORE)) db.createObjectStore(SEMANTIC_STORE);
         };
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error || new Error("IndexedDB open failed"));
@@ -131,11 +181,34 @@
       }
       return stored;
     }
+    async readEmbeddings(ids) {
+      try {
+        const db = await this.open();
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction(SEMANTIC_STORE, "readonly"), store = tx.objectStore(SEMANTIC_STORE);
+          Promise.all(ids.map(id => new Promise((done, fail) => {
+            const req = store.get(String(id)); req.onsuccess = () => done(req.result || null); req.onerror = () => fail(req.error);
+          }))).then(values => { resolve(Object.fromEntries(ids.map((id, i) => [String(id), values[i]]))); }, reject);
+        });
+      } catch (_) { return {}; }
+    }
+    async writeEmbeddings(entries) {
+      if (!entries || !Object.keys(entries).length) return false;
+      try {
+        const db = await this.open();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(SEMANTIC_STORE, "readwrite"), store = tx.objectStore(SEMANTIC_STORE);
+          for (const [id, vector] of Object.entries(entries)) store.put(vector, String(id));
+          tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error);
+        });
+        return true;
+      } catch (_) { return false; }
+    }
   }
 
   class PortableRecommendationEngine {
-    constructor({ store = new BrowserProfileStore(), random = Math.random, clock = Date.now } = {}) {
-      this.store = store; this.random = random; this.clock = clock; this.profile = emptyProfile();
+    constructor({ store = new BrowserProfileStore(), random = Math.random, clock = Date.now, semanticProvider = new BrowserSemanticProvider() } = {}) {
+      this.store = store; this.random = random; this.clock = clock; this.semanticProvider = semanticProvider; this.embeddingVectors = new Map(); this.profile = emptyProfile();
       this.writeChain = Promise.resolve();
       this.ready = Promise.resolve(store.read()).then(saved => {
         if (saved && saved.version === 1) this.profile = { ...emptyProfile(), ...saved };
@@ -198,6 +271,41 @@
         posterior.alpha += reward; posterior.beta += 1 - reward;
       }
     }
+    async recordSearch(query) {
+      await this.ready;
+      const value = String(query || "").trim().slice(0, 160);
+      if (!value) return false;
+      this.profile.searches = [{ query: value, at: this.clock() }, ...(this.profile.searches || []).filter(row => normalizedText(row.query) !== normalizedText(value))].slice(0, 60);
+      await this.persist(); return true;
+    }
+    getInterestChips({ history = [], likes = [], limit = 8 } = {}) {
+      const topics = new Map(), creators = new Map();
+      const stop = new Set(["the", "and", "for", "with", "from", "this", "that", "how", "what", "your", "you", "are", "was", "into", "about", "video", "official"]);
+      const addItem = (item, weight = 1) => {
+        const creator = creatorId(item);
+        if (creator) { const prev = creators.get(creator) || { label: item.channel || item.creator || creator, score: 0 }; prev.score += weight; creators.set(creator, prev); }
+        const supplied = [...(Array.isArray(item.tags) ? item.tags : []), ...(Array.isArray(item.topicTags) ? item.topicTags : [])].map(normalizedText).filter(Boolean);
+        const words = supplied.length ? supplied : tokensFor(item).filter(token => !token.startsWith("~") && !token.includes("_") && !stop.has(token));
+        for (const word of new Set(words)) if (!stop.has(word) && word.length > 2) topics.set(word, (topics.get(word) || 0) + weight);
+      };
+      for (const event of this.profile.events) {
+        if (!["heartbeat", "complete", "like"].includes(event.type)) continue;
+        const item = this.profile.catalog[event.videoId]; if (item) addItem(item, Math.max(0.1, Math.min(1, event.watchSeconds / 60 || 0.4)));
+      }
+      for (const row of history) addItem({ ...row, id: row.videoId || row.id }, 0.7);
+      for (const row of likes) if (row && typeof row === "object") addItem({ ...row, id: row.videoId || row.id }, 1.2);
+      const topicRows = [...topics].sort((a, b) => b[1] - a[1]).slice(0, Math.max(0, limit - 2)).map(([value, score]) => ({ kind: "topic", value, label: value[0].toUpperCase() + value.slice(1), score }));
+      const creatorRows = [...creators].sort((a, b) => b[1].score - a[1].score).slice(0, 2).map(([value, row]) => ({ kind: "creator", value, label: row.label, score: row.score }));
+      return [...topicRows, ...creatorRows].slice(0, limit);
+    }
+    getAutocompleteSuggestions(query = "", { history = [], likes = [], limit = 8 } = {}) {
+      const q = normalizedText(query), results = [], seen = new Set();
+      const add = (value, kind) => { const text = String(value || "").trim(); const key = normalizedText(text); if (text && (!q || key.includes(q)) && !seen.has(key) && results.length < limit) { seen.add(key); results.push({ query: text, kind }); } };
+      for (const row of this.profile.searches || []) add(row.query, "recent-search");
+      for (const chip of this.getInterestChips({ history, likes, limit: 10 })) add(chip.kind === "creator" ? chip.label : chip.value, chip.kind);
+      for (const value of likes || []) { const id = typeof value === "object" ? value.videoId || value.id : value; const item = typeof value === "object" ? value : this.profile.catalog[String(id)]; if (item) add(item.channel || item.title, "favorite"); }
+      return results.slice(0, limit);
+    }
     exportProfile() { return JSON.stringify({ app: "thefstudents-portable-recommendations", ...safeClone(this.profile) }, null, 2); }
     async importProfile(raw) {
       const data = typeof raw === "string" ? JSON.parse(raw) : raw;
@@ -225,40 +333,109 @@
       }
       return { positive, skipped, liked, now };
     }
-    rank(candidates, { surface = "home", currentVideoId = null, history = [], likes = [], disliked = [], notInterested = [], blockedCreators = [] } = {}) {
+    async rankWithSemantic(candidates, options = {}) {
+      await this.ready;
       const items = (candidates || []).filter(validItem);
       if (!items.length) return [];
       this.remember(items);
+      const contextItems = [];
+      for (const event of this.profile.events.slice(-120)) {
+        const past = this.profile.catalog[event.videoId];
+        if (past && ["heartbeat", "complete", "like", "click"].includes(event.type)) contextItems.push(past);
+      }
+      for (const row of [...(options.history || []), ...(options.likes || [])]) {
+        const historical = { ...row, id: row.videoId || row.id, title: row.title || row.name };
+        if (validItem(historical)) contextItems.push(historical);
+      }
+      const current = options.currentItem || this.profile.catalog[String(options.currentVideoId || "")];
+      if (current && validItem(current)) contextItems.push(current);
+      const unique = new Map([...items, ...contextItems].filter(validItem).map(item => [videoId(item), item]));
+      const queryKey = options.queryText ? `query:${normalizedText(options.queryText)}` : null;
+      const cached = await this.store.readEmbeddings([...unique.keys()]);
+      for (const [id, vector] of Object.entries(cached)) if (Array.isArray(vector)) this.embeddingVectors.set(id, vector);
+      const missing = [...unique.keys()].filter(id => !this.embeddingVectors.has(id));
+      if (queryKey && !this.embeddingVectors.has(queryKey)) missing.push(queryKey);
+      if (missing.length && this.semanticProvider?.available !== false) {
+        const docs = missing.map(key => key === queryKey ? String(options.queryText).slice(0, 900) : semanticText(unique.get(key)));
+        const work = this.semanticProvider.embed(docs).then(async vectors => {
+          if (!Array.isArray(vectors) || vectors.length !== missing.length) throw new Error("Invalid semantic vectors");
+          const stored = {};
+          vectors.forEach((vector, i) => {
+            if (!Array.isArray(vector) || !vector.length || vector.some(value => !Number.isFinite(Number(value)))) return;
+            this.embeddingVectors.set(missing[i], vector.map(Number));
+            if (missing[i] !== queryKey) stored[missing[i]] = vector.map(Number);
+          });
+          await this.store.writeEmbeddings(stored);
+        }).catch(() => false);
+        // Do not hold up feed rendering while a model downloads; a late result is
+        // cached for the next rerank, while this request falls back to lexical TF-IDF.
+        await Promise.race([work, new Promise(resolve => setTimeout(resolve, 1200))]);
+      }
+      const semanticVectors = Object.fromEntries([...this.embeddingVectors.entries()]);
+      return this.rank(items, { ...options, semanticVectors, queryVector: queryKey ? semanticVectors[queryKey] : null });
+    }
+    rank(candidates, { surface = "home", currentVideoId = null, currentItem = null, queryText = "", queryVector = null, semanticVectors = {}, history = [], likes = [], disliked = [], notInterested = [], blockedCreators = [] } = {}) {
+      const items = (candidates || []).filter(validItem);
+      if (!items.length) return [];
+      if (!Object.keys(semanticVectors).length && this.embeddingVectors.size) semanticVectors = Object.fromEntries(this.embeddingVectors);
       const signals = this._pastSignals({ history, likes });
-      const vectors = vectorize(items);
+      let vectors = vectorize(items), queryLexicalVector = null;
+      if (queryText) {
+        const jointVectors = vectorize([{ title: queryText }, ...items]);
+        queryLexicalVector = jointVectors[0]; vectors = jointVectors.slice(1);
+      }
       const positiveVectors = signals.positive.map(signal => ({ ...signal, vector: vectorize([signal.item])[0] }));
       const skippedVectors = signals.skipped.map(signal => ({ ...signal, vector: vectorize([signal.item])[0] }));
       const allIds = new Set([...(notInterested || []).map(String), ...(disliked || []).map(String), ...this.profile.notInterested, ...this.profile.disliked]);
       const blocked = new Set([...(blockedCreators || []).map(creatorId), ...this.profile.blockedCreators]);
       const session = this.profile.session.slice(-SESSION_LIMIT).map(e => this.profile.catalog[e.videoId]).filter(Boolean);
-      const current = items.find(x => videoId(x) === String(currentVideoId)) || this.profile.catalog[String(currentVideoId)];
+      const current = items.find(x => videoId(x) === String(currentVideoId)) || currentItem || this.profile.catalog[String(currentVideoId)];
       const currentVector = current ? vectorize([current, ...items])[0] : null;
       const sessionVectors = session.length ? vectorize([...session, ...items]).slice(0, session.length) : [];
       const weights = surface === "up_next"
-        ? { content: 0.38, longTerm: 0.14, session: 0.30, satisfaction: 0.12, exploration: 0.06 }
-        : { content: 0.14, longTerm: 0.39, session: 0.18, satisfaction: 0.17, exploration: 0.12 };
+        ? { content: 0.34, longTerm: 0.12, session: 0.28, satisfaction: 0.12, exploration: 0.06, creator: 0.08, query: 0 }
+        : surface === "search"
+          ? { content: 0.06, longTerm: 0.12, session: 0.04, satisfaction: 0.12, exploration: 0.02, creator: 0.08, query: 0.56 }
+          : surface === "new_to_you"
+            ? { content: 0.16, longTerm: 0.25, session: 0.12, satisfaction: 0.12, exploration: 0.25, creator: 0.10, query: 0 }
+            : { content: 0.12, longTerm: 0.34, session: 0.16, satisfaction: 0.16, exploration: 0.10, creator: 0.12, query: 0 };
       const watched = new Set([...(history || []).map(x => String(x.videoId || x.id)), ...this.profile.events.filter(e => e.type === "heartbeat" || e.type === "complete").map(e => e.videoId)]);
       const exposure = this.profile.impressions;
       const scored = items.map((item, i) => {
         const id = videoId(item), creator = creatorId(item), titleVec = vectors[i];
-        let longTerm = 0, longWeight = 0, negative = 0;
-        for (const signal of positiveVectors) { const sim = cosine(titleVec, signal.vector); const creatorMatch = creator && creator === creatorId(signal.item) ? 0.35 : 0; const amount = signal.weight * Math.max(sim, creatorMatch); longTerm += amount; longWeight += signal.weight; }
+        let longTerm = 0, longWeight = 0, negative = 0, creatorAffinity = 0, semanticTotal = 0, semanticWeight = 0;
+        const candidateDense = semanticVectors[id];
+        for (const signal of positiveVectors) {
+          const lexical = cosine(titleVec, signal.vector);
+          const sameCreator = creator && creator === creatorId(signal.item);
+          const creatorMatch = sameCreator ? 0.35 : 0;
+          const historicalDense = semanticVectors[videoId(signal.item)];
+          const semantic = candidateDense && historicalDense ? denseCosine(candidateDense, historicalDense) : lexical;
+          const relevance = 0.55 * lexical + 0.45 * semantic;
+          longTerm += signal.weight * Math.max(relevance, creatorMatch); longWeight += signal.weight;
+          semanticTotal += signal.weight * semantic; semanticWeight += signal.weight;
+          if (sameCreator) creatorAffinity += signal.weight;
+        }
         for (const signal of skippedVectors) negative += signal.weight * cosine(titleVec, signal.vector);
+        const semanticTagSimilarity = semanticWeight ? semanticTotal / semanticWeight : 0;
+        creatorAffinity = longWeight ? Math.min(1, creatorAffinity / longWeight) : 0;
+        const queryLexical = queryLexicalVector ? cosine(titleVec, queryLexicalVector) : 0;
+        const querySemantic = queryVector && candidateDense ? denseCosine(candidateDense, queryVector) : queryLexical;
         longTerm = longWeight ? Math.min(1, longTerm / Math.max(1, Math.sqrt(longWeight))) : 0;
         let momentum = 0, currentMomentum = 0, sequenceMomentum = 0;
-        if (current && surface === "up_next") currentMomentum = cosine(titleVec, currentVector) * 0.65 + (creator && creator === creatorId(current) ? 0.35 : 0);
+        if (current && surface === "up_next") {
+          const currentDense = semanticVectors[videoId(current)];
+          const currentSimilarity = candidateDense && currentDense ? denseCosine(candidateDense, currentDense) : cosine(titleVec, currentVector);
+          currentMomentum = currentSimilarity * 0.65 + (creator && creator === creatorId(current) ? 0.35 : 0);
+        }
         if (sessionVectors.length) {
-          const offset = session.length;
           let norm = 0, total = 0;
           for (let j = 0; j < session.length; j++) {
             const event = this.profile.session[this.profile.session.length - session.length + j];
             const decay = Math.exp(-(session.length - 1 - j) / 3);
-            const similarity = cosine(vectors[i], vectorize([session[j], item])[0]);
+            const sessionDense = semanticVectors[videoId(session[j])];
+            const similarity = candidateDense && sessionDense ? denseCosine(candidateDense, sessionDense)
+              : cosine(vectors[i], vectorize([session[j], item])[0]);
             const positiveAction = ["heartbeat", "complete", "like", "click"].includes(event?.type);
             total += (positiveAction ? 1 : -0.9) * similarity * decay; norm += decay;
           }
@@ -279,13 +456,32 @@
         const bandit = betaSample(posterior.alpha, posterior.beta, this.random);
         const exploration = (0.65 * unwatched + 0.35 * recent) * (0.7 * bandit + 0.3 / Math.sqrt(1 + (exposure[id] || 0)));
         const explicitNegative = allIds.has(id) || blocked.has(creator);
+        const queryRelevance = Math.max(0, Math.min(1, 0.55 * queryLexical + 0.45 * querySemantic));
+        const satisfactionBoost = Math.max(-1, Math.min(1, satisfaction + (signals.liked.has(id) ? 0.45 : 0)));
+        const topMatchedSignals = positiveVectors.map(signal => ({
+          label: signal.item.title || signal.item.channel || "Watched interest",
+          similarity: Math.max(cosine(titleVec, signal.vector), creator && creator === creatorId(signal.item) ? 0.35 : 0),
+          type: creator && creator === creatorId(signal.item) ? "creator" : "topic"
+        })).filter(signal => signal.similarity > 0.05).sort((a, b) => b.similarity - a.similarity).slice(0, 3);
+        if (queryText && queryRelevance > 0.05) topMatchedSignals.unshift({ label: String(queryText).slice(0, 100), similarity: queryRelevance, type: "search query" });
+        const breakdown = {
+          semanticTagSimilarity: Number((semanticWeight ? semanticTagSimilarity : Math.max(querySemantic, queryLexical)).toFixed(4)),
+          lexicalQueryRelevance: Number(queryLexical.toFixed(4)),
+          semanticQueryRelevance: Number(querySemantic.toFixed(4)),
+          sessionMomentum: Number(momentum.toFixed(4)),
+          creatorAffinity: Number(creatorAffinity.toFixed(4)),
+          satisfactionBoost: Number(satisfactionBoost.toFixed(4)),
+          thompsonExplorationBonus: Number(exploration.toFixed(4)),
+          negativeFeedbackPenalty: Number(Math.min(0.65, negative * 0.12).toFixed(4)),
+          topMatchedSignals
+        };
         let score = weights.content * (surface === "up_next" ? momentum : longTerm)
           + weights.longTerm * longTerm + weights.session * momentum
-          + weights.satisfaction * satisfaction + weights.exploration * exploration
+          + weights.satisfaction * satisfactionBoost + weights.exploration * exploration
+          + weights.creator * creatorAffinity + weights.query * queryRelevance
           - Math.min(0.65, negative * 0.12);
-        if (signals.liked.has(id)) score += 0.16;
         if (explicitNegative) score = -Infinity;
-        return { item, id, creator, score, exploration, watched: watched.has(id), index: i };
+        return { item, id, creator, score, exploration, watched: watched.has(id), index: i, breakdown };
       }).sort((a, b) => b.score - a.score || a.index - b.index);
       const selected = [], creatorCounts = new Map(), pool = [...scored];
       while (pool.length && selected.length < items.length) {
@@ -296,11 +492,12 @@
         const row = pool.splice(ix, 1)[0]; selected.push(row);
         if (row.creator) creatorCounts.set(row.creator, (creatorCounts.get(row.creator) || 0) + 1);
       }
-      return selected.map(row => ({ ...row.item, recommendationScore: row.score, recommendationExploration: row.exploration, recommendationSurface: surface }));
+      return selected.map(row => ({ ...row.item, recommendationScore: row.score, recommendationExploration: row.exploration,
+        recommendationSurface: surface, recommendationBreakdown: row.breakdown }));
     }
     getProfile() { return safeClone(this.profile); }
   }
 
-  return { BrowserProfileStore, PortableRecommendationEngine, cosine, tokensFor,
-    constants: { DB_NAME, STORE_NAME, PROFILE_LOCAL_KEY, MAX_EVENTS, SESSION_LIMIT } };
+  return { BrowserProfileStore, BrowserSemanticProvider, PortableRecommendationEngine, cosine, denseCosine, tokensFor,
+    constants: { DB_NAME, STORE_NAME, SEMANTIC_STORE, PROFILE_LOCAL_KEY, MAX_EVENTS, SESSION_LIMIT } };
 });
