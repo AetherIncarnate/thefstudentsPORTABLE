@@ -32,6 +32,15 @@ test('static HTML loads the local recommender and does not call recommendation A
   assert.match(html, /fetchVideoCommentsUncached\(\{\.\.\.params,signal:undefined\}\)/);
   assert.match(html, /function jsonRequestCacheTtl\(url\)/);
   assert.match(html, /SHORT_JSON_CACHE\.set\(key,\{at:Date\.now\(\),ttl,data\}\)/);
+  const settingsStart = html.indexOf('function SettingsSheet');
+  const playbackTab = html.indexOf('tab==="playback"&&React.createElement("div",{className:"space-y-5"}', settingsStart);
+  const qualityControl = html.indexOf('Preferred Proxy Stream Quality', settingsStart);
+  assert.ok(playbackTab >= 0 && qualityControl > playbackTab, 'proxy quality controls belong to Playback & performance');
+  assert.match(html.slice(settingsStart, html.indexOf('function ModalOverlay', settingsStart)), /wispExpanded&&React\.createElement\("div"/);
+  assert.match(html, /Manage Wisp endpoints/);
+  assert.match(html, /proxyTestNotice&&React\.createElement\("p",\{role:"status"/);
+  assert.match(html, /placeholder:"wss:\/\/wisp\.example\.org\/"/);
+  assert.match(html, /grid-template-columns:210px minmax\(0,1fr\)!important/);
   assert.match(html, /if\(forceRefresh\)\{JSON_CACHE_EPOCH\+\+;SHORT_JSON_CACHE\.clear\(\);INFLIGHT_JSON\.clear\(\)\}/);
   assert.ok(fs.existsSync(require.resolve('../embedding-worker.js')));
   assert.doesNotMatch(html, /\/recommend(?:\?|"|`|\/)/);
