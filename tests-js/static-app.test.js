@@ -7,6 +7,9 @@ test('static HTML loads the local recommender and does not call recommendation A
   assert.match(html, /<script src="recommendation-engine\.js"><\/script>/);
   assert.match(html, /<script src="fail-backup\.js"><\/script>/);
   assert.match(html, /settings\.relativeDates\?formatRelativeDate\(rel\.published/);
+  assert.match(html, /normalizePublishedIso\(r\.published\?\?r\.publishedText\?\?r\.uploadedDate\?\?r\.uploaded\)/);
+  assert.match(html, /streamed/);
+  assert.match(html, /Mark as watched/);
   assert.match(html, /Piped \/ Invidious captions/);
   assert.match(html, /EXTRA_PLAYBACK_INVIDIOUS/);
   assert.match(html, /toggleNativePictureInPicture\(videoElRef\.current\)/);
