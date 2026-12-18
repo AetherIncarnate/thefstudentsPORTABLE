@@ -62,6 +62,20 @@ test('Home follows long-term taste while Up Next follows the current video', asy
   assert.equal(upNext[0].id, 'space-next');
 });
 
+test('completed or explicitly skipped videos are excluded from recommendation results', async () => {
+  const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: localStorageMock() }), random: () => 0.5 });
+  await engine.ready;
+  await engine.record('complete', video('finished', 'Completed topic', 'A'));
+  await engine.record('skip', video('skipped', 'Skipped topic', 'B'));
+  const results = engine.rank([
+    video('finished', 'Completed topic', 'A'),
+    video('skipped', 'Skipped topic', 'B'),
+    video('almost', 'Almost finished topic', 'D'),
+    video('fresh', 'Fresh unrelated topic', 'C')
+  ], { history: [{ videoId: 'almost', title: 'Almost finished topic', duration: 100, lastPosition: 96 }] });
+  assert.deepEqual(results.map(item => item.id), ['fresh']);
+});
+
 test('negative feedback suppresses the video and its channel', async () => {
   const engine = new PortableRecommendationEngine({ random: () => 0.5 });
   await engine.ready;
