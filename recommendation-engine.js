@@ -20,6 +20,13 @@
   const MAX_EVENTS = 3000;
   const SESSION_LIMIT = 10;
   const DAY = 86400000;
+  const RANKING_WEIGHTS = {
+    home: { content: 0.12, longTerm: 0.34, session: 0.16, satisfaction: 0.16, exploration: 0.10, creator: 0.12, query: 0 },
+    up_next: { content: 0.34, longTerm: 0.12, session: 0.28, satisfaction: 0.12, exploration: 0.06, creator: 0.08, query: 0 },
+    search: { content: 0.06, longTerm: 0.12, session: 0.04, satisfaction: 0.12, exploration: 0.02, creator: 0.08, query: 0.56 },
+    new_to_you: { content: 0.16, longTerm: 0.25, session: 0.12, satisfaction: 0.12, exploration: 0.25, creator: 0.10, query: 0 }
+  };
+  const ALGORITHM_VERSION = "portable-ranker-2";
 
   function emptyProfile() {
     return { version: 1, catalog: {}, events: [], impressions: {}, beta: {}, session: [],
@@ -192,6 +199,20 @@
         });
       } catch (_) { return {}; }
     }
+    async readAllEmbeddings() {
+      try {
+        const db = await this.open();
+        return await new Promise((resolve, reject) => {
+          const store = db.transaction(SEMANTIC_STORE, "readonly").objectStore(SEMANTIC_STORE);
+          const keys = store.getAllKeys(), values = store.getAll();
+          keys.onerror = values.onerror = () => reject(keys.error || values.error);
+          let keyRows, valueRows;
+          const complete = () => { if (keyRows && valueRows) resolve(Object.fromEntries(keyRows.map((key, i) => [String(key), valueRows[i]]))); };
+          keys.onsuccess = () => { keyRows = keys.result || []; complete(); };
+          values.onsuccess = () => { valueRows = values.result || []; complete(); };
+        });
+      } catch (_) { return {}; }
+    }
     async writeEmbeddings(entries) {
       if (!entries || !Object.keys(entries).length) return false;
       try {
@@ -307,13 +328,30 @@
       return results.slice(0, limit);
     }
     exportProfile() { return JSON.stringify({ app: "thefstudents-portable-recommendations", ...safeClone(this.profile) }, null, 2); }
-    async importProfile(raw) {
+    async importProfile(raw, { merge = false } = {}) {
       const data = typeof raw === "string" ? JSON.parse(raw) : raw;
       if (!data || data.version !== 1 || data.app && data.app !== "thefstudents-portable-recommendations") throw new Error("Unsupported recommendation profile format");
-      const next = { ...emptyProfile(), ...data };
-      next.events = Array.isArray(next.events) ? next.events.slice(-MAX_EVENTS) : [];
-      next.session = Array.isArray(next.session) ? next.session.slice(-SESSION_LIMIT) : [];
-      this.profile = next; await this.persist(); return this.profile;
+      const incoming = { ...emptyProfile(), ...data };
+      if (merge) {
+        const current = this.profile || emptyProfile();
+        const mergeRows = (a, b, key) => {
+          const rows = new Map();
+          for (const row of [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]) {
+            const id = key(row);
+            if (id != null) rows.set(String(id), row);
+          }
+          return [...rows.values()];
+        };
+        incoming.events = mergeRows(current.events, incoming.events, row => row.id || `${row.videoId}:${row.type}:${row.at}`);
+        incoming.searches = mergeRows(current.searches, incoming.searches, row => row.id || `${row.query}:${row.at}`);
+        incoming.session = mergeRows(current.session, incoming.session, row => row.id || `${row.videoId}:${row.at}`);
+        incoming.catalog = { ...(incoming.catalog || {}), ...(current.catalog || {}) };
+        for (const field of ["likes", "disliked", "notInterested", "blockedCreators"]) incoming[field] = [...new Set([...(incoming[field] || []), ...(current[field] || [])])];
+        incoming.impressions = { ...(incoming.impressions || {}), ...(current.impressions || {}) };
+      }
+      incoming.events = Array.isArray(incoming.events) ? incoming.events.slice(-MAX_EVENTS) : [];
+      incoming.session = Array.isArray(incoming.session) ? incoming.session.slice(-SESSION_LIMIT) : [];
+      this.profile = incoming; await this.persist(); return this.profile;
     }
     _pastSignals(extra = {}) {
       const now = this.clock(), positive = [], skipped = [], liked = new Set([...this.profile.likes, ...(extra.likes || []).map(value => String(typeof value === "object" ? value.videoId || value.id || "" : value))]);
@@ -392,13 +430,7 @@
       const current = items.find(x => videoId(x) === String(currentVideoId)) || currentItem || this.profile.catalog[String(currentVideoId)];
       const currentVector = current ? vectorize([current, ...items])[0] : null;
       const sessionVectors = session.length ? vectorize([...session, ...items]).slice(0, session.length) : [];
-      const weights = surface === "up_next"
-        ? { content: 0.34, longTerm: 0.12, session: 0.28, satisfaction: 0.12, exploration: 0.06, creator: 0.08, query: 0 }
-        : surface === "search"
-          ? { content: 0.06, longTerm: 0.12, session: 0.04, satisfaction: 0.12, exploration: 0.02, creator: 0.08, query: 0.56 }
-          : surface === "new_to_you"
-            ? { content: 0.16, longTerm: 0.25, session: 0.12, satisfaction: 0.12, exploration: 0.25, creator: 0.10, query: 0 }
-            : { content: 0.12, longTerm: 0.34, session: 0.16, satisfaction: 0.16, exploration: 0.10, creator: 0.12, query: 0 };
+      const weights = RANKING_WEIGHTS[surface] || RANKING_WEIGHTS.home;
       const watched = new Set([...(history || []).map(x => String(x.videoId || x.id)), ...this.profile.events.filter(e => e.type === "heartbeat" || e.type === "complete").map(e => e.videoId)]);
       const exposure = this.profile.impressions;
       const scored = items.map((item, i) => {
