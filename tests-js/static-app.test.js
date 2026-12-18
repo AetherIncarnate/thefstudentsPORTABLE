@@ -16,6 +16,10 @@ test('static HTML loads the local recommender and does not call recommendation A
   assert.match(html, /Piped \/ Invidious captions/);
   assert.match(html, /EXTRA_PLAYBACK_INVIDIOUS/);
   assert.match(html, /toggleNativePictureInPicture\(videoElRef\.current\)/);
+  assert.match(html, /className:\"yt-settings-sheet w-full sm:max-w-none/);
+  assert.match(html, /React\.createElement\(SheetTitle,\{className:"flex items-center gap-2 text-lg"\},React\.createElement\(Icons\.Sliders,\{className:"size-5 text-primary"\}\),"Settings"\)/);
+  assert.match(html, /yt-settings-nav mt-4 grid/);
+  assert.match(html, /left:50%!important;top:50%!important/);
   assert.match(html, /discovery:v11/);
   assert.match(html, /Array\.isArray\(cached\?\.feed\?\.videos\)/);
   assert.match(html, /comments:v2:/);
