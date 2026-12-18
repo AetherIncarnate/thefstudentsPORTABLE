@@ -24,21 +24,28 @@
     const timestamp = Date.parse(normalize(value, now));
     if (!Number.isFinite(timestamp)) return typeof value === "string" ? value : "";
     const seconds = Math.max(0, Math.floor((now - timestamp) / SECOND));
-    if (seconds < 60) return `${seconds} second${seconds === 1 ? "" : "s"} ago`;
-    if (seconds < 3600) {
-      const minutes = Math.floor(seconds / 60), remainder = seconds % 60;
-      return `${minutes} minute${minutes === 1 ? "" : "s"} ${remainder} second${remainder === 1 ? "" : "s"} ago`;
-    }
-    if (seconds < 86400) {
-      const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60), remainder = seconds % 60;
-      return `${hours} hour${hours === 1 ? "" : "s"} ${minutes} minute${minutes === 1 ? "" : "s"} ${remainder} second${remainder === 1 ? "" : "s"} ago`;
-    }
-    for (const [unit, divisor] of [["year", 31557600], ["month", 2629800], ["week", 604800], ["day", 86400]]) {
-      const count = Math.floor(seconds / divisor);
-      if (count >= 1) return `${count} ${unit}${count === 1 ? "" : "s"} ago`;
-    }
-    return "0 seconds ago";
+    const part = (count, unit) => `${count} ${unit}${count === 1 ? "" : "s"}`;
+    if (seconds < 60) return `${part(seconds, "second")} ago`;
+    const units = seconds < 3600 ? [60, "minute"]
+      : seconds < 86400 ? [3600, "hour", 60, "minute"]
+      : seconds < 604800 ? [86400, "day", 3600, "hour"]
+      : seconds < 2629800 ? [604800, "week", 86400, "day"]
+      : seconds < 31557600 ? [2629800, "month", 86400, "day"]
+      : [31557600, "year", 2629800, "month"];
+    const [divisor, unit, subDivisor, subUnit] = units;
+    const count = Math.floor(seconds / divisor);
+    const remainder = subDivisor ? Math.floor(seconds % divisor / subDivisor) : 0;
+    return `${part(count, unit)}${remainder ? ` ${part(remainder, subUnit)}` : ""} ago`;
   }
 
-  return { normalize, format };
+  function nextUpdateDelay(value, now = Date.now()) {
+    const timestamp = Date.parse(normalize(value, now));
+    if (!Number.isFinite(timestamp)) return 60000;
+    const ageSeconds = Math.max(0, (now - timestamp) / SECOND);
+    const stepSeconds = ageSeconds < 60 ? 1 : ageSeconds < 86400 ? 60 : ageSeconds < 604800 ? 3600 : ageSeconds < 31557600 ? 86400 : 2629800;
+    const remainder = ageSeconds % stepSeconds;
+    return Math.max(100, Math.ceil((stepSeconds - remainder) * SECOND));
+  }
+
+  return { normalize, format, nextUpdateDelay };
 });
