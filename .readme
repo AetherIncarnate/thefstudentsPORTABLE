@@ -1,0 +1,98 @@
+# TheFStudents Portable — project and architecture guide
+
+## What this repository is
+
+TheFStudents Portable is a browser-first, YouTube-style video discovery and watching application delivered as a static site. The live application is the `index.html` document plus its static assets. It runs on Vercel's static hosting, can be downloaded and opened as a portable HTML app, and has **no required application backend**: no Python server, FastAPI service, database server, Redis instance, model-serving service, or server-side user account is part of the live recommendation path.
+
+User-specific library and recommendation data stay in the user's browser. The application can use public video information providers and playback/media hosts to search, resolve, and play videos; those optional content sources are not this application's backend and are not necessary to compute recommendations from content already known to the local app. If the browser is offline, network-loaded catalogs, search, thumbnails, and playback may be unavailable; previously stored profile data and the local recommender remain local. “Offline-capable” does not mean that YouTube's remote catalog or streams are bundled into the project.
+
+The UI is intentionally bundled/minified into `index.html`. The client recommendation implementation is kept readable in [`recommendation-engine.js`](recommendation-engine.js), loaded by the static HTML before its application bundle. No frontend code should call `/recommend`, `/events`, localhost, or a recommendation server. The code under `video_recommender/` is an **optional offline research/reference package only**; it is not imported or needed by the static site.
+
+## Live browser architecture
+
+```text
+Static index.html + recommendation-engine.js
+         │
+         ├─ Home candidates: locally obtained public feed/search results
+         ├─ Up Next candidates: current video's related results / local fallback
+         ├─ local profile: IndexedDB, localStorage compatibility fallback
+         └─ PortableRecommendations
+              ├─ real video ID catalog observed by this browser
+              ├─ TF-IDF word, word-bigram and character-trigram vectors
+              ├─ content / creator similarity retrieval
+              ├─ long-term decayed preference profile
+              ├─ last-ten-event session momentum
+              ├─ completion, likes, repeat watches, bounces and explicit dislikes
+              ├─ Beta-Bernoulli Thompson exploration
+              └─ surface weights, negative suppression and creator diversity
+```
+
+### Catalog and candidate retrieval
+
+There is no shipped synthetic catalog and no generated integer surrogate for a video's identity in the live engine. Candidates use the real IDs supplied by the active feed, related-video rail, search results, watch history, and imported local profile. The engine caches safe display metadata observed in the browser. For the available candidates it builds weighted word, bigram, and character-trigram vectors from title, description, topic/tag fields, and creator metadata. It scores cosine similarity and creator affinity against local interest and session items. This is a compact on-device content-retrieval index, not a claim that the browser has the complete YouTube catalog or YouTube's private embeddings.
+
+### Ranking objectives and surfaces
+
+`PortableRecommendationEngine.rank(candidates, options)` scores each candidate with distinct Home and Up Next settings:
+
+- **Home** emphasizes longer-term interests, decayed watch history, tags/topics, creators, satisfaction, and measured exploration.
+- **Up Next** emphasizes the current video's title/creator similarity and recent sequence continuity, while retaining long-term preference and satisfaction signals.
+- Positive watch/completion/like signals and repeat history improve topic/creator interest. Short watches under ten seconds are treated as bounce evidence. Skips and “Not interested” add penalties; “Don't recommend channel” suppresses the creator. Explicit local blocks take precedence over all positive and exploration scores.
+- The first 20 ranked slots limit a creator to two items when other eligible creators exist. Low-exposure and not-yet-watched items receive a bounded Thompson-sampling opportunity score; actual exposure counts and observed outcomes update local Beta posteriors.
+
+The objective is intended as a transparent, tunable local ranking baseline. It is not a copy of YouTube's proprietary algorithm, and sparse local history naturally produces less personalized results. With sparse history, content similarity and a small uncertainty-based exploration term dominate; source order is retained only as a stable final tie-break.
+
+### Feedback and browser persistence
+
+Card impressions are recorded only after at least half of a card has remained visible for one second. Each impression stores its zero-based slot position and surface. Clicks, watch heartbeats, pauses, seeks, completions, likes, skips, bounces, and explicit negative-feedback actions update the local recommendation profile. Heartbeats are derived from the existing playback progress callbacks; exact playback position, duration, completion state, and watched seconds are also maintained by the app's library.
+
+The primary profile store is IndexedDB. A `localStorage` fallback supports browsers where IndexedDB is blocked or unavailable; an in-memory fallback keeps the current page session usable if both persistent stores fail or exceed quota. Existing video history, exact progress, completion, likes, notes, and library features are persisted in the app's browser library store. Recommendation events, impression positions, local creator/video feedback, session sequence, and bandit posteriors are persisted by `recommendation-engine.js`. Data is bounded to avoid unbounded event growth. The browser's own storage-clearing policy can still remove it.
+
+In Settings → **Portable Customization Pack**, users can export/import a JSON recommendation profile. The recommendation profile includes the local engine state and selected portable library data: playback history/progress, video/Shorts likes, disliked IDs, not-interested IDs, and blocked channels. It is user-controlled: the profile is not transmitted to a server. Treat exported JSON as private because it can reveal viewing interests.
+
+### Static deployment and offline behavior
+
+Vercel serves `index.html`, `recommendation-engine.js`, and other static files directly. `vercel.json` contains only client-side route rewrites so deep links such as `/watch`, `/channel/...`, `/playlist`, and `/shorts/...` resolve to the same HTML app. The live recommendation module makes **zero network requests**. No Vercel function, API route, proxy route, or hosted recommender is required. Existing public content-provider requests elsewhere in the app are unrelated to ranking and may be unavailable offline.
+
+## Repository map
+
+- `index.html` — minified static application shell and UI bundle. It loads the local recommendation module, adapts Home and Up Next candidate lists, and logs local browser events.
+- `recommendation-engine.js` — readable, self-contained client engine, browser storage adapter, local feedback model, and profile export/import primitives. Also exports CommonJS for Node tests.
+- `tests-js/recommendation-engine.test.js` — Node tests for storage persistence/fallback, surface differentiation, and negative-feedback suppression.
+- `.github/workflows/recommender-tests.yml` — JavaScript syntax/unit tests and the optional Python research-package tests.
+- `vercel.json` — static hosting route rewrites, not an API/backend configuration.
+- `video_recommender/` — offline educational Python models, feature contracts, FAISS retrieval, synthetic data/demo, and a reference API. These examples can help researchers compare server-side approaches, but none are required or invoked by the deployed browser app. Do not configure the static frontend to call `serve.py`.
+
+## Development and checks
+
+The browser engine has no npm runtime dependencies. With Node.js 20 or newer:
+
+```sh
+node --check recommendation-engine.js
+node --test tests-js/*.test.js
+```
+
+Check the minified app's inline JavaScript after editing it:
+
+```sh
+python3 - <<'PY'
+import re
+source = open('index.html', encoding='utf-8').read()
+for number, script in enumerate(re.findall(r'<script[^>]*>(.*?)</script>', source, re.S)):
+    open(f'/tmp/thefstudents-inline-{number}.js', 'w', encoding='utf-8').write(script)
+PY
+for script in /tmp/thefstudents-inline-*.js; do node --check "$script"; done
+```
+
+For optional offline Python research only, install `video_recommender/requirements.txt` and run:
+
+```sh
+python3 -m compileall -q video_recommender
+python3 -m unittest discover -s video_recommender/tests -v
+```
+
+Do not start or deploy the Python FastAPI example to exercise the live app. A pull request or CI run may execute the Python reference suite independently from the static browser application.
+
+## Design boundaries and privacy
+
+Recommendations use only information locally available to this browser profile and the current candidate metadata. There is no cross-device identity or shared global user model unless the user explicitly exports and imports a profile. Clearing browser storage resets local personalization. Imported profiles are version-checked and bounded; inspect exports before sharing them. This architecture favors portability, user control, and a small static deployment over server-scale catalog coverage, collaborative filtering, multi-device synchronization, or globally trained models.

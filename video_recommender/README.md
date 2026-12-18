@@ -1,6 +1,6 @@
 # Video Recommendation Engine Starter
 
-An educational, first-party recommendation architecture modeled on common large-scale video recommender patterns. It is **not YouTube's proprietary code, weights, data, or exact algorithm**. The included model/demo is a synthetic-data starter, not production-ready ranking or a claim of equivalent quality.
+An educational, first-party recommendation architecture modeled on common large-scale video recommender patterns. It is **not YouTube's proprietary code, weights, data, or exact algorithm**. The included model/demo is a synthetic-data starter, not production-ready ranking or a claim of equivalent quality. This directory is an **optional offline research/reference tool only**: the live portable app is the static `index.html` plus `recommendation-engine.js`, uses no backend server, and does not call this FastAPI example. See the repository-level [`.readme`](../.readme) for the shipped static architecture.
 
 ## Multi-stage architecture
 

@@ -4,10 +4,18 @@ on:
   push:
     paths:
       - "video_recommender/**"
+      - "recommendation-engine.js"
+      - "tests-js/**"
+      - "index.html"
+      - ".readme"
       - ".github/workflows/recommender-tests.yml"
   pull_request:
     paths:
       - "video_recommender/**"
+      - "recommendation-engine.js"
+      - "tests-js/**"
+      - "index.html"
+      - ".readme"
       - ".github/workflows/recommender-tests.yml"
 
 jobs:
@@ -24,4 +32,9 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r video_recommender/requirements.txt
       - run: python -m compileall -q video_recommender
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --check recommendation-engine.js
+      - run: node --test tests-js/*.test.js
       - run: python -m unittest discover -s video_recommender/tests -v
