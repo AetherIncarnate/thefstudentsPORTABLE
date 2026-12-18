@@ -19,6 +19,9 @@ test('static HTML loads the local recommender and does not call recommendation A
   assert.match(html, /className:\"yt-settings-sheet w-full sm:max-w-none/);
   assert.match(html, /grid-template-columns:210px minmax\(0,1fr\)!important/);
   assert.match(html, /yt-settings-content>div>section/);
+  assert.match(html, /\.yt-settings-content ul,\.yt-settings-content ol\{list-style:none!important/);
+  assert.match(html, /input\[type="checkbox"\]\{appearance:none!important/);
+  assert.match(html, /input\[type="checkbox"\]:checked::after/);
   assert.match(html, /"aria-current":tab===id\?"page"/);
   assert.match(html, /React\.createElement\(SheetTitle,\{className:"flex items-center gap-2 text-lg"\},React\.createElement\(Icons\.Sliders,\{className:"size-5 text-primary"\}\),"Settings"\)/);
   assert.match(html, /yt-settings-nav mt-4 grid/);
