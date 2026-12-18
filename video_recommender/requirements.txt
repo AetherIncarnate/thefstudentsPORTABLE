@@ -2,3 +2,5 @@ numpy>=1.26,<3
 torch>=2.2,<3
 # Optional at runtime: FaissVideoIndex falls back to NumPy exact search.
 faiss-cpu>=1.8,<2
+fastapi>=0.110,<1
+uvicorn[standard]>=0.29,<1
