@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const vm = require('node:vm');
 const html = fs.readFileSync(require.resolve('../index.html'), 'utf8');
 
 test('static HTML loads the local recommender and does not call recommendation APIs', () => {
@@ -8,7 +9,7 @@ test('static HTML loads the local recommender and does not call recommendation A
   assert.match(html, /<script src="fail-backup\.js"><\/script>/);
   assert.match(html, /<script src="relative-time\.js"><\/script>/);
   assert.match(html, /settings\?\.relativeDates\?React\.createElement\(RelativeTimestamp,\{value:comment\.published\}\)/);
-  assert.match(html, /React\.createElement\(RelativeTimestamp,\{value:rel\.published\}\)/);
+  assert.match(html, /settings\.relativeDates\?React\.createElement\(RelativeTimestamp,\{value:rel\.published\}\):new Date\(rel\.published\)\.toLocaleDateString/);
   assert.match(html, /normalizePublishedIso\(r\.published\?\?r\.publishedText\?\?r\.uploadedDate\?\?r\.uploaded\)/);
   assert.ok(fs.existsSync(require.resolve('../relative-time.js')));
   assert.match(html, /Mark as watched/);
@@ -26,4 +27,13 @@ test('static HTML loads the local recommender and does not call recommendation A
   assert.doesNotMatch(html, /\/recommend(?:\?|"|`|\/)/);
   assert.doesNotMatch(html, /\/events(?:\?|"|`|\/)/);
   assert.doesNotMatch(html, /RECOMMENDER_API_BASE|recommenderNumericId/);
+});
+
+test('the full inline application bundle parses before browser startup', () => {
+  const scriptStart = html.indexOf('<script>"use strict";');
+  assert.notEqual(scriptStart, -1);
+  const bodyStart = scriptStart + '<script>'.length;
+  const bodyEnd = html.indexOf('</script><script>', bodyStart);
+  assert.ok(bodyEnd > bodyStart, 'closing script tag is present');
+  assert.doesNotThrow(() => new vm.Script(html.slice(bodyStart, bodyEnd), { filename: 'index.html inline bundle' }));
 });
