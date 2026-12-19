@@ -113,6 +113,48 @@ test('optional music exclusion filters high-confidence music formats without hid
   assert.equal(engine.rank(candidates, { surface: 'search', excludeMusic: true }).length, 4);
 });
 
+test('multi-source candidate merge deduplicates IDs and retains source provenance', () => {
+  const { mergeCandidateSources } = require('../recommendation-engine.js');
+  const rows = mergeCandidateSources([
+    { source: 'Discovery Feed', videos: [video('a', 'Default result'), video('b', 'Shared result')] },
+    { source: 'Topic Cluster', videos: [video('b', 'Shared result with richer metadata'), video('c', 'Cluster result')] },
+    { source: 'Adjacent Exploration', videos: [video('d', 'Novel result')] }
+  ]);
+  assert.deepEqual(rows.map(row => row.id), ['a', 'b', 'c', 'd']);
+  assert.equal(rows.find(row => row.id === 'b').candidateSource, 'Discovery Feed');
+  assert.deepEqual(rows.find(row => row.id === 'b').candidateSources, ['Discovery Feed', 'Topic Cluster']);
+});
+
+test('repeated unseen Home impressions progressively reduce score until a click resets fatigue', async () => {
+  let now = Date.now();
+  const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: storage }), random: () => 0.5, clock: () => now });
+  await engine.ready;
+  const item = video('ignored', 'Woodworking cabinet joinery guide', 'maker');
+  const baseline = engine.rank([item], { surface: 'home' })[0].recommendationScore;
+  for (let i = 0; i < 4; i++) { now += 1000; await engine.record('impression', item, { surface: 'home', slotPosition: i, visibilityRatio: 0.75 }); }
+  const fatigued = engine.rank([item], { surface: 'home' })[0];
+  assert.ok(fatigued.recommendationBreakdown.impressionFatigue > 0);
+  assert.equal(engine.getProfile().events.at(-1).visibilityRatio, 0.75);
+  assert.ok(fatigued.recommendationScore < baseline);
+  await engine.record('click', item, { surface: 'home' });
+  const reset = engine.rank([item], { surface: 'home' })[0];
+  assert.equal(reset.recommendationBreakdown.impressionFatigue, 0);
+});
+
+test('Up Next favors continuation matches in the first slots and keeps multiple sources', async () => {
+  const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: storage }), random: () => 0.5 });
+  await engine.ready;
+  const current = video('now', 'Acoustic guitar folk fingerstyle performance', 'folk');
+  const candidates = [
+    ...Array.from({ length: 4 }, (_, i) => ({ ...video(`deep-${i}`, `Acoustic guitar folk fingerstyle lesson ${i}`, 'folk'), candidateSource: 'Topic Cluster' })),
+    ...Array.from({ length: 4 }, (_, i) => ({ ...video(`new-${i}`, `Independent pottery studio wheel art ${i}`, `maker-${i}`), candidateSource: 'Adjacent Exploration' }))
+  ];
+  const rows = engine.rank(candidates, { surface: 'up_next', currentVideoId: 'now', currentItem: current });
+  assert.ok(rows.slice(0, 3).some(row => row.candidateSource === 'Topic Cluster'));
+  assert.ok(rows.slice(0, 7).some(row => row.candidateSource === 'Adjacent Exploration'));
+  assert.ok(rows.every(row => Number.isFinite(row.recommendationScore)));
+});
+
 test('new-to-you ranking explains exploration and returns score components', async () => {
   const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: storage }), random: () => 0.5 });
   await engine.ready;

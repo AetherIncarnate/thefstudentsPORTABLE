@@ -118,6 +118,24 @@
   }
   function sigmoid(value) { return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, value)))); }
   function validItem(item) { return item && videoId(item) && (item.title || item.name || item.channel || item.tags); }
+  function mergeCandidateSources(sourceRows = []) {
+    const merged = new Map();
+    for (const row of sourceRows) {
+      const source = String(row?.source || "Discovery Feed");
+      for (const candidate of row?.videos || []) {
+        if (!validItem(candidate)) continue;
+        const id = videoId(candidate), existing = merged.get(id);
+        if (!existing) merged.set(id, { ...candidate, candidateSource: source, candidateSources: [source] });
+        else {
+          existing.candidateSources = [...new Set([...(existing.candidateSources || [existing.candidateSource]), source])];
+          // Keep the richest record while preserving the original source as the primary provenance.
+          if (Object.keys(candidate).length > Object.keys(existing).length) Object.assign(existing, candidate);
+          existing.candidateSource ||= source;
+        }
+      }
+    }
+    return [...merged.values()];
+  }
   function betaSample(alpha, beta, random) {
     function gamma(shape) {
       if (shape < 1) return gamma(shape + 1) * Math.pow(Math.max(1e-12, random()), 1 / shape);
@@ -297,7 +315,8 @@
         slotPosition: Number.isFinite(details.slotPosition) ? details.slotPosition : null,
         watchSeconds: Math.max(0, Number(details.watchSeconds) || 0), surface: details.surface || "home",
         completionRatio: type === "complete" ? 1 : Math.max(0, Math.min(1,
-          (Number(details.watchSeconds) || 0) / Math.max(1, Number(item.durationSec || item.duration || details.durationSeconds) || 0))) };
+          (Number(details.watchSeconds) || 0) / Math.max(1, Number(item.durationSec || item.duration || details.durationSeconds) || 0))),
+        visibilityRatio: Number.isFinite(Number(details.visibilityRatio)) ? Math.max(0, Math.min(1, Number(details.visibilityRatio))) : null };
       this.profile.events.push(event);
       if (this.profile.events.length > MAX_EVENTS) this.profile.events.splice(0, this.profile.events.length - MAX_EVENTS);
       if (type === "impression") this.profile.impressions[id] = (this.profile.impressions[id] || 0) + 1;
@@ -503,6 +522,19 @@
       const weights = RANKING_WEIGHTS[surface] || RANKING_WEIGHTS.home;
       const watched = new Set([...(history || []).map(x => String(x.videoId || x.id)), ...this.profile.events.filter(e => e.type === "heartbeat" || e.type === "complete").map(e => e.videoId)]);
       const exposure = this.profile.impressions;
+      const ignoredImpressions = new Map();
+      const impressionRuns = new Map();
+      for (const event of this.profile.events || []) {
+        const id = String(event.videoId || ""); if (!id || event.surface !== "home") continue;
+        if (event.type === "click") impressionRuns.set(id, 0);
+        else if (event.type === "impression") impressionRuns.set(id, (impressionRuns.get(id) || 0) + 1);
+      }
+      for (const [id, count] of impressionRuns) {
+        const recentImpressions = (this.profile.events || []).filter(event => event.videoId === id && event.type === "impression" && event.surface === "home").slice(-Math.min(count, 8));
+        const ageDays = recentImpressions.length ? Math.max(0, (this.clock() - Number(recentImpressions.at(-1).at || this.clock())) / DAY) : 100;
+        const fatigue = Math.max(0, count - 1) * Math.exp(-ageDays / 14);
+        if (count >= 2) ignoredImpressions.set(id, Math.min(1, fatigue / 5));
+      }
       const viewRows = items.map(item => parseCount(item.views ?? item.viewCount ?? item.viewCountText));
       const viewLogs = viewRows.filter(value => value > 0).map(value => Math.log1p(value)).sort((a, b) => a - b);
       const viewAt = p => viewLogs.length ? viewLogs[Math.min(viewLogs.length - 1, Math.floor((viewLogs.length - 1) * p))] : 0;
@@ -587,6 +619,10 @@
         const durationSimilarity = preferredDuration && durationSec
           ? Math.exp(-Math.abs(Math.log(durationSec / preferredDuration)) / 1.2) : 0.5;
         const durationFit = 0.5 * (1 - durationConfidence) + durationSimilarity * durationConfidence;
+        const impressionFatigue = surface === "home" ? (ignoredImpressions.get(id) || 0) : 0;
+        const sourceName = String(item.candidateSource || item.sourceLabel || item.source || "Discovery Feed");
+        const microTopic = normalizedText((item.topicTags || item.tags || []).slice?.(0, 2).join(" ") || item.title || "").split(" ").filter(Boolean).slice(0, 2).join(" ");
+        const affinityFreshnessBoost = surface === "home" && creatorAffinity > 0.2 && freshness > 0.45 ? 0.045 * creatorAffinity * freshness : 0;
         const explicitNegative = allIds.has(id) || blocked.has(creator);
         const queryRelevance = Math.max(0, Math.min(1, 0.55 * queryLexical + 0.45 * querySemantic));
         const satisfactionBoost = Math.max(-1, Math.min(1, satisfaction + (signals.liked.has(id) ? 0.45 : 0)));
@@ -608,6 +644,9 @@
           popularity: Number(popularity.toFixed(4)),
           durationFit: Number(durationFit.toFixed(4)),
           novelty: Number(novelty.toFixed(4)),
+          impressionFatigue: Number(impressionFatigue.toFixed(4)),
+          candidateSource: sourceName,
+          affinityFreshnessBoost: Number(affinityFreshnessBoost.toFixed(4)),
           personalizationConfidence: Number((1 - Math.exp(-positiveVectors.length / 6)).toFixed(4)),
           negativeFeedbackPenalty: Number(Math.min(0.75, negative * 0.16).toFixed(4)),
           topMatchedSignals
@@ -617,10 +656,10 @@
           + weights.satisfaction * satisfactionBoost + weights.exploration * exploration
           + weights.creator * creatorAffinity + weights.query * queryRelevance
           + weights.freshness * freshness + weights.popularity * popularity
-          + weights.durationFit * durationFit + weights.novelty * novelty
-          - Math.min(0.75, negative * 0.16);
+          + weights.durationFit * durationFit + weights.novelty * novelty + affinityFreshnessBoost
+          - Math.min(0.75, negative * 0.16) - impressionFatigue * 0.12;
         if (explicitNegative) score = -Infinity;
-        return { item, id, creator, score, exploration, watched: watched.has(id), index: i, breakdown };
+        return { item, id, creator, score, exploration, watched: watched.has(id), index: i, microTopic, momentum, longTerm, breakdown };
       }).sort((a, b) => b.score - a.score || a.index - b.index);
       const selected = [], creatorCounts = new Map(), pool = [...scored];
       const diversityWeight = surface === "search" ? 0.035 : surface === "up_next" ? 0.095 : 0.085;
@@ -629,14 +668,23 @@
         for (let i = 0; i < pool.length; i++) {
           const row = pool[i];
           if (allIds.has(row.id) || blocked.has(row.creator)) continue;
+          let zoneScore = row.score;
+          if (surface === "up_next") {
+            const zone = selected.length < 3 ? "continuation" : selected.length < 7 ? "favorites" : "exploration";
+            zoneScore += zone === "continuation" ? row.momentum * 0.22
+              : zone === "favorites" ? row.longTerm * 0.20 + row.breakdown.creatorAffinity * 0.12
+                : row.exploration * 0.18 + row.breakdown.novelty * 0.12;
+          }
           const maxRedundancy = selected.reduce((max, chosen) => Math.max(max,
             Math.max(cosine(row.vector, chosen.vector),
               semanticVectors[row.id] && semanticVectors[chosen.id] ? denseCosine(semanticVectors[row.id], semanticVectors[chosen.id]) : 0)), 0);
           const creatorCount = row.creator ? creatorCounts.get(row.creator) || 0 : 0;
           const creatorPenalty = creatorCount ? Math.min(surface === "up_next" ? 0.45 : 0.12, creatorCount * (surface === "up_next" ? 0.45 : selected.length < 8 ? 0.12 : 0.04)) : 0;
           const redundancyPenalty = maxRedundancy * diversityWeight * (selected.length < 8 ? 1 : 0.55);
-          const adjusted = row.score - creatorPenalty - redundancyPenalty;
-          if (adjusted > bestScore) { bestScore = adjusted; bestIndex = i; row.breakdown.diversityPenalty = Number((creatorPenalty + redundancyPenalty).toFixed(4)); }
+          let pacingPenalty = 0;
+          if (surface === "home" && row.microTopic && selected.length >= 2 && selected.slice(-2).every(chosen => chosen.microTopic === row.microTopic)) pacingPenalty = 0.14;
+          const adjusted = zoneScore - creatorPenalty - redundancyPenalty - pacingPenalty;
+          if (adjusted > bestScore) { bestScore = adjusted; bestIndex = i; row.breakdown.diversityPenalty = Number((creatorPenalty + redundancyPenalty + pacingPenalty).toFixed(4)); }
         }
         if (bestIndex < 0) break;
         const row = pool.splice(bestIndex, 1)[0]; row.finalScore = bestScore; selected.push(row);
@@ -668,6 +716,6 @@
     getProfile() { return safeClone(this.profile); }
   }
 
-  return { BrowserProfileStore, BrowserSemanticProvider, PortableRecommendationEngine, cosine, denseCosine, tokensFor,
+  return { BrowserProfileStore, BrowserSemanticProvider, PortableRecommendationEngine, cosine, denseCosine, tokensFor, mergeCandidateSources,
     constants: { DB_NAME, STORE_NAME, SEMANTIC_STORE, PROFILE_LOCAL_KEY, MAX_EVENTS, SESSION_LIMIT } };
 });
