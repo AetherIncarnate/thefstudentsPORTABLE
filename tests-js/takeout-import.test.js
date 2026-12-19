@@ -28,6 +28,18 @@ test('parses quoted Takeout CSV and extracts YouTube video IDs from watch URLs',
   assert.deepEqual([row.id, row.title, row.at], ['abcdefghijk', 'Interesting title', Date.parse('2024-05-01T12:30:00Z')]);
 });
 
+test('imports Google Takeout watch-history HTML exports', async () => {
+  const html = `<!doctype html><div class="content-cell">Watched <a href="https://www.youtube.com/watch?v=abcdefghijk">A &amp; B: Night Sky</a><br/>From <a href="https://www.youtube.com/channel/UCcreator">Sky &amp; Space</a><br/>Dec 1, 2023, 8:15:00 PM UTC</div>`;
+  const { parseHtmlRecords } = require('../takeout-import.js');
+  const rows = parseHtmlRecords(html);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, 'abcdefghijk');
+  assert.equal(rows[0].title, 'A & B: Night Sky');
+  assert.equal(rows[0].channel, 'Sky & Space');
+  const parsed = await parseGoogleTakeout([{ name: 'YouTube/history/watch-history.html', content: html }]);
+  assert.equal(parsed.data.history[0].id, 'abcdefghijk');
+});
+
 test('reads a compressed Takeout ZIP fully locally', async () => {
   const zlib = require('node:zlib');
   const name = Buffer.from('YouTube/history/watch-history.json');

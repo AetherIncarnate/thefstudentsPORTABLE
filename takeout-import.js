@@ -86,6 +86,30 @@
     const watchSeconds = Number(findValue(row, ["watchseconds", "watchtime", "durationseconds"])) || 0;
     return { id, videoId: id, title: title || id, channel, channelId, lastWatched: timestampOf(row), at: timestampOf(row), watchSeconds };
   }
+  function decodeHtml(value) {
+    return String(value || "").replace(/<br\s*\/?\s*>/gi, " ").replace(/<\/p\s*>/gi, " ").replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&quot;/gi, "\"").replace(/&#39;|&apos;/gi, "'").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
+      .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code))).replace(/&#x([a-f0-9]+);/gi, (_, code) => String.fromCodePoint(parseInt(code, 16))).replace(/\s+/g, " ").trim();
+  }
+  function parseHtmlRecords(source) {
+    const html = String(source || "");
+    const cells = html.match(/<div\b[^>]*class=["'][^"']*content-cell[^"']*["'][^>]*>[\s\S]*?<\/div>/gi) || [html];
+    const rows = [];
+    for (const cell of cells) {
+      const anchors = [...cell.matchAll(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
+      for (const anchor of anchors) {
+        const href = anchor[1].replace(/&amp;/gi, "&"), anchorText = decodeHtml(anchor[2]);
+        const id = urlVideoId(href); if (!id) continue;
+        const channelLink = anchors.find(other => other !== anchor && /\/(?:channel|user)\/|\/@/.test(other[1]));
+        const cellText = decodeHtml(cell);
+        const dateMatch = cellText.match(/(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)[^,;]{0,40}(?:,?\s+\d{4})?/i);
+        rows.push({ id, videoId: id, title: anchorText.replace(/^(?:Watched|Viewed)\s+/i, "").trim() || id, titleUrl: href,
+          channel: channelLink ? decodeHtml(channelLink[2]) : "", channelId: channelLink ? channelLink[1].split("/").filter(Boolean).at(-1) : "",
+          time: dateMatch?.[0] || "", comment: cellText });
+      }
+    }
+    return rows;
+  }
   function flattenRecords(data) {
     if (Array.isArray(data)) return data.flatMap(flattenRecords);
     if (!data || typeof data !== "object") return [];
@@ -141,7 +165,7 @@
     for (const file of files) {
       const category = categoryFor(file.name); if (!category) continue;
       let records;
-      try { records = /\.csv$/i.test(file.name) ? parseCsv(file.content) : flattenRecords(JSON.parse(file.content)); }
+      try { records = /\.csv$/i.test(file.name) ? parseCsv(file.content) : /\.html?$/i.test(file.name) ? parseHtmlRecords(file.content) : flattenRecords(JSON.parse(file.content)); }
       catch { continue; }
       counts[category] = (counts[category] || 0) + records.length;
       for (const row of records) {
@@ -182,5 +206,5 @@
     for (const category of Object.keys(data)) data[category] = data[category].slice(0, 50000);
     return { data, report: { filesRead: files.length, categoryCounts: counts, videosFound: data.videos.length, importedAt: Date.now() } };
   }
-  return { parseCsv, categoryFor, videoRecord, parseGoogleTakeout, MAX_ARCHIVE_BYTES, MAX_UNCOMPRESSED_BYTES };
+  return { parseCsv, parseHtmlRecords, categoryFor, videoRecord, parseGoogleTakeout, MAX_ARCHIVE_BYTES, MAX_UNCOMPRESSED_BYTES };
 });
