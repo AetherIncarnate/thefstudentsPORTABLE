@@ -21,12 +21,13 @@
   const SESSION_LIMIT = 10;
   const DAY = 86400000;
   const RANKING_WEIGHTS = {
-    home: { content: 0.12, longTerm: 0.34, session: 0.16, satisfaction: 0.16, exploration: 0.10, creator: 0.12, query: 0 },
-    up_next: { content: 0.34, longTerm: 0.12, session: 0.28, satisfaction: 0.12, exploration: 0.06, creator: 0.08, query: 0 },
-    search: { content: 0.06, longTerm: 0.12, session: 0.04, satisfaction: 0.12, exploration: 0.02, creator: 0.08, query: 0.56 },
-    new_to_you: { content: 0.16, longTerm: 0.25, session: 0.12, satisfaction: 0.12, exploration: 0.25, creator: 0.10, query: 0 }
+    // Weights are relevance-first; exploration and feed-quality priors are bounded tie-breakers.
+    home: { content: 0.16, longTerm: 0.28, session: 0.12, satisfaction: 0.14, exploration: 0.07, creator: 0.09, query: 0, freshness: 0.06, popularity: 0.02, durationFit: 0.03, novelty: 0.03 },
+    up_next: { content: 0.26, longTerm: 0.12, session: 0.23, satisfaction: 0.12, exploration: 0.04, creator: 0.08, query: 0, freshness: 0.03, popularity: 0.01, durationFit: 0.06, novelty: 0.05 },
+    search: { content: 0.04, longTerm: 0.09, session: 0.02, satisfaction: 0.10, exploration: 0.02, creator: 0.04, query: 0.56, freshness: 0.03, popularity: 0.03, durationFit: 0.04, novelty: 0.03 },
+    new_to_you: { content: 0.12, longTerm: 0.20, session: 0.10, satisfaction: 0.10, exploration: 0.20, creator: 0.08, query: 0, freshness: 0.08, popularity: 0.03, durationFit: 0.04, novelty: 0.05 }
   };
-  const ALGORITHM_VERSION = "portable-ranker-2";
+  const ALGORITHM_VERSION = "portable-ranker-3";
 
   function emptyProfile() {
     return { version: 1, catalog: {}, events: [], impressions: {}, beta: {}, session: [],
@@ -36,14 +37,18 @@
   function normalizedText(value) {
     return String(value || "").normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   }
+  const TOKEN_STOPWORDS = new Set(["a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "how", "in", "into", "is", "it", "of", "on", "or", "the", "this", "to", "was", "were", "what", "when", "where", "which", "with", "you", "your"]);
+  function wordTokens(value) { return normalizedText(value).split(/\s+/).filter(word => word && !TOKEN_STOPWORDS.has(word)); }
   function tokensFor(item) {
-    const text = normalizedText([item.title, item.name, item.channel, item.creator, item.description,
-      ...(Array.isArray(item.tags) ? item.tags : []), ...(Array.isArray(item.topicTags) ? item.topicTags : [])].join(" "));
-    const words = text.split(/\s+/).filter(Boolean);
-    const result = [...words];
-    for (let i = 0; i < words.length - 1; i++) result.push(`${words[i]}_${words[i + 1]}`);
-    // Character trigrams make title matching resilient to punctuation and variants.
-    const compact = `  ${text}  `;
+    // Field-aware term boosts keep titles and explicit tags more informative than boilerplate descriptions.
+    const title = wordTokens([item.title, item.name].filter(Boolean).join(" ")).slice(0, 40);
+    const tags = wordTokens([...(Array.isArray(item.tags) ? item.tags : []), ...(Array.isArray(item.topicTags) ? item.topicTags : [])].join(" ")).slice(0, 50);
+    const creator = wordTokens([item.channel, item.creator].filter(Boolean).join(" ")).slice(0, 12);
+    const description = wordTokens(String(item.description || "").slice(0, 700)).slice(0, 90);
+    const result = [...title, ...title, ...title, ...tags, ...tags, ...creator, ...description];
+    for (const words of [title, tags]) for (let i = 0; i < words.length - 1; i++) result.push(`${words[i]}_${words[i + 1]}`, `${words[i]}_${words[i + 1]}`);
+    // Character shingles use titles/tags only: resistant to spelling variants without letting long descriptions dominate.
+    const compact = `  ${[...title, ...tags].join(" ")}  `;
     for (let i = 0; i + 3 <= compact.length; i++) result.push(`~${compact.slice(i, i + 3)}`);
     return result;
   }
@@ -85,6 +90,14 @@
   }
   function creatorId(item) { return String(item.channelId || item.creatorId || item.channel || item.creator || "").trim().toLowerCase(); }
   function videoId(item) { return String(item.id || item.videoId || "").trim(); }
+  function parseCount(value) {
+    if (Number.isFinite(value)) return Math.max(0, value);
+    const text = String(value || "").trim().replace(/,/g, "");
+    const match = text.match(/(\d+(?:\.\d+)?)\s*([kmb])?/i);
+    if (!match) return 0;
+    return Number(match[1]) * ({ k: 1e3, m: 1e6, b: 1e9 }[String(match[2] || "").toLowerCase()] || 1);
+  }
+  function sigmoid(value) { return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, value)))); }
   function validItem(item) { return item && videoId(item) && (item.title || item.name || item.channel || item.tags); }
   function betaSample(alpha, beta, random) {
     function gamma(shape) {
@@ -356,24 +369,47 @@
       this.profile = incoming; await this.persist(); return this.profile;
     }
     _pastSignals(extra = {}) {
-      const now = this.clock(), positive = [], skipped = [], liked = new Set([...this.profile.likes, ...(extra.likes || []).map(value => String(typeof value === "object" ? value.videoId || value.id || "" : value))]);
-      for (const event of this.profile.events) {
-        const ageDays = Math.max(0, (now - event.at) / DAY);
-        const decay = Math.exp(-ageDays / 30);
-        const item = this.profile.catalog[event.videoId];
-        if (!item) continue;
-        if (["heartbeat", "complete", "like", "click"].includes(event.type)) positive.push({ item, weight: decay * Math.max(0.08, Math.min(1.5, event.watchSeconds / 45 || 0.2)) });
-        if (["skip", "bounce", "not_interested"].includes(event.type)) skipped.push({ item, weight: decay * (event.type === "not_interested" ? 2.5 : 0.9) });
+      const now = this.clock(), positiveById = new Map(), negativeById = new Map();
+      const liked = new Set([...(this.profile.likes || []), ...(extra.likes || []).map(value => String(typeof value === "object" ? value.videoId || value.id || "" : value))]);
+      const mergeSignal = (map, item, weight, type) => {
+        const id = videoId(item); if (!id || !Number.isFinite(weight) || weight <= 0) return;
+        const current = map.get(id);
+        // Noisy-OR aggregation rewards repeated positive/negative evidence but caps runaway heartbeat events.
+        const bounded = Math.min(2.5, weight);
+        map.set(id, { item, type, weight: current ? Math.min(3, current.weight + bounded * 0.3) : bounded });
+      };
+      for (const event of this.profile.events || []) {
+        const item = this.profile.catalog[event.videoId]; if (!item) continue;
+        const ageDays = Math.max(0, (now - Number(event.at || now)) / DAY), decay = Math.exp(-ageDays / (event.type === "like" ? 120 : 45));
+        const seconds = Math.max(0, Number(event.watchSeconds) || 0);
+        if (["heartbeat", "complete", "like", "click"].includes(event.type)) {
+          const weight = event.type === "like" ? 2.2 : event.type === "complete" ? 1.65
+            : event.type === "heartbeat" ? 0.35 + 0.65 * Math.min(1, seconds / 90) : 0.12;
+          mergeSignal(positiveById, item, weight * decay, event.type);
+        }
+        if (["skip", "bounce", "not_interested", "dislike"].includes(event.type)) {
+          const weight = event.type === "not_interested" || event.type === "dislike" ? 2.4 : event.type === "bounce" ? 1.25 : 0.9;
+          mergeSignal(negativeById, item, weight * decay, event.type);
+        }
       }
       for (const h of extra.history || []) {
-        const stored = this.profile.catalog[String(h.videoId || h.id)] || {};
-        const item = { ...stored, ...h, id: h.videoId || h.id, title: h.title || h.name || stored.title, channel: h.channel || stored.channel, channelId: h.channelId || stored.channelId,
+        const id = String(h.videoId || h.id || ""), stored = this.profile.catalog[id] || {};
+        const item = { ...stored, ...h, id, title: h.title || h.name || stored.title, channel: h.channel || stored.channel, channelId: h.channelId || stored.channelId,
           topicTags: [...new Set([...(stored.topicTags || []), ...(h.topicTags || [])])] };
         if (!validItem(item)) continue;
-        const elapsed = Math.max(0, now - (h.updatedAt || h.lastWatchedAt || now));
-        positive.push({ item, weight: Math.exp(-elapsed / (30 * DAY)) * Math.max(0.1, Math.min(1.5, Number(h.lastPosition || h.watchSeconds || 30) / Math.max(20, Number(h.duration || 120)))) });
+        const elapsed = Math.max(0, now - Number(h.updatedAt || h.lastWatchedAt || h.lastWatched || now));
+        const duration = Math.max(0, Number(h.duration || h.durationSec || item.durationSec) || 0);
+        const position = Math.max(0, Number(h.lastPosition || h.position || h.watchSeconds) || 0);
+        const retention = duration ? Math.min(1, position / duration) : (h.completed ? 1 : 0.45);
+        const repeats = Math.min(3, Math.max(0, Number(h.watchCount) || 0));
+        const quality = 0.25 + retention * 0.95 + (h.completed ? 0.55 : 0) + repeats * 0.12 + (liked.has(id) ? 0.7 : 0);
+        mergeSignal(positiveById, item, Math.min(2.5, quality) * Math.exp(-elapsed / (45 * DAY)), h.completed ? "complete" : "history");
       }
-      return { positive, skipped, liked, now };
+      for (const id of liked) {
+        const item = this.profile.catalog[id];
+        if (item) mergeSignal(positiveById, item, 1.4, "like");
+      }
+      return { positive: [...positiveById.values()], skipped: [...negativeById.values()], liked, now };
     }
     async rankWithSemantic(candidates, options = {}) {
       await this.ready;
@@ -417,7 +453,9 @@
       return this.rank(items, { ...options, semanticVectors, queryVector: queryKey ? semanticVectors[queryKey] : null });
     }
     rank(candidates, { surface = "home", currentVideoId = null, currentItem = null, queryText = "", queryVector = null, semanticVectors = {}, history = [], likes = [], disliked = [], notInterested = [], blockedCreators = [] } = {}) {
-      const items = (candidates || []).filter(validItem);
+      const uniqueItems = new Map();
+      for (const item of candidates || []) if (validItem(item) && !uniqueItems.has(videoId(item))) uniqueItems.set(videoId(item), item);
+      const items = [...uniqueItems.values()];
       if (!items.length) return [];
       if (!Object.keys(semanticVectors).length && this.embeddingVectors.size) semanticVectors = Object.fromEntries(this.embeddingVectors);
       const signals = this._pastSignals({ history, likes });
@@ -437,6 +475,7 @@
       const skippedEvents = this.profile.events.filter(event => event.type === "skip").map(event => String(event.videoId));
       const allIds = new Set([...(notInterested || []).map(String), ...(disliked || []).map(String), ...this.profile.notInterested, ...this.profile.disliked,
         ...(this.profile.skippedIds || []), ...(this.profile.completedIds || []), ...completedInHistory, ...completedEvents, ...skippedEvents]);
+      if (surface === "up_next" && currentVideoId) allIds.add(String(currentVideoId));
       const blocked = new Set([...(blockedCreators || []).map(creatorId), ...this.profile.blockedCreators]);
       const session = this.profile.session.slice(-SESSION_LIMIT).map(e => this.profile.catalog[e.videoId]).filter(Boolean);
       const current = items.find(x => videoId(x) === String(currentVideoId)) || currentItem || this.profile.catalog[String(currentVideoId)];
@@ -445,6 +484,21 @@
       const weights = RANKING_WEIGHTS[surface] || RANKING_WEIGHTS.home;
       const watched = new Set([...(history || []).map(x => String(x.videoId || x.id)), ...this.profile.events.filter(e => e.type === "heartbeat" || e.type === "complete").map(e => e.videoId)]);
       const exposure = this.profile.impressions;
+      const viewRows = items.map(item => parseCount(item.views ?? item.viewCount ?? item.viewCountText));
+      const viewLogs = viewRows.filter(value => value > 0).map(value => Math.log1p(value)).sort((a, b) => a - b);
+      const viewAt = p => viewLogs.length ? viewLogs[Math.min(viewLogs.length - 1, Math.floor((viewLogs.length - 1) * p))] : 0;
+      const lowView = viewAt(0.15), highView = viewAt(0.9);
+      const durationRows = (history || []).filter(row => {
+        const duration = Number(row.duration || row.durationSec || 0), position = Number(row.lastPosition || row.position || 0);
+        return duration >= 60 && (row.completed || position / duration >= 0.65 || Number(row.totalWatchSeconds) / duration >= 0.65);
+      }).map(row => Math.log(Math.max(60, Number(row.duration || row.durationSec))));
+      const preferredDuration = durationRows.length ? Math.exp(durationRows.reduce((sum, value) => sum + value, 0) / durationRows.length) : 0;
+      const durationConfidence = 1 - Math.exp(-durationRows.length / 4);
+      const popularityById = new Map(items.map((item, i) => {
+        if (!viewLogs.length) return [videoId(item), 0.35];
+        const logViews = Math.log1p(viewRows[i]);
+        return [videoId(item), highView > lowView ? Math.max(0, Math.min(1, (logViews - lowView) / (highView - lowView))) : 0.5];
+      }));
       const scored = items.map((item, i) => {
         const id = videoId(item), creator = creatorId(item), titleVec = vectors[i];
         let longTerm = 0, longWeight = 0, negative = 0, creatorAffinity = 0, semanticTotal = 0, semanticWeight = 0;
@@ -489,16 +543,31 @@
           ? Math.max(0, Math.min(1, currentMomentum * 0.75 + sequenceMomentum * 0.25))
           : sequenceMomentum;
         const historyRows = (history || []).filter(h => String(h.videoId || h.id) === id);
-        const satisfied = historyRows.reduce((a, h) => a + (h.completed ? 1 : 0) + (Number(h.likeCount || 0) > 0 ? 0.5 : 0), 0);
+        const satisfactionFromHistory = historyRows.reduce((sum, h) => {
+          const duration = Number(h.duration || h.durationSec || 0), position = Number(h.lastPosition || h.position || 0);
+          const retention = duration ? Math.min(1, position / duration) : (h.completed ? 1 : 0.35);
+          return sum + (h.completed ? 0.55 : 0) + retention * 0.35 + (Number(h.likeCount || 0) > 0 ? 0.35 : 0);
+        }, 0);
         const repeatWatches = this.profile.events.filter(event => event.videoId === id && ["heartbeat", "complete"].includes(event.type)).length;
-        const satisfaction = Math.max(-1, Math.min(1, satisfied * 0.15 + Math.max(0, repeatWatches - 1) * 0.04 - negative * 0.20));
+        const satisfaction = Math.max(-1, Math.min(1, satisfactionFromHistory + Math.max(0, repeatWatches - 1) * 0.07 - negative * 0.24));
         const publishedAt = Date.parse(item.publishedAt || item.published || item.uploadedAt || "");
-        const recent = item.isNew || item.freshness ? 1 : Number.isFinite(publishedAt)
-          ? Math.max(0, Math.min(1, 1 - Math.max(0, this.clock() - publishedAt) / (14 * DAY))) : 0;
+        const freshness = item.isNew || item.freshness ? 1 : Number.isFinite(publishedAt)
+          ? Math.exp(-Math.max(0, this.clock() - publishedAt) / (24 * DAY * 24)) : 0.4;
         const unwatched = watched.has(id) ? 0 : 1;
         const posterior = this.profile.beta[id] || { alpha: 1, beta: 1 };
-        const bandit = betaSample(posterior.alpha, posterior.beta, this.random);
-        const exploration = (0.65 * unwatched + 0.35 * recent) * (0.7 * bandit + 0.3 / Math.sqrt(1 + (exposure[id] || 0)));
+        const posteriorMass = Math.max(2, Number(posterior.alpha) + Number(posterior.beta));
+        const posteriorMean = Math.max(0, Math.min(1, Number(posterior.alpha) / posteriorMass));
+        const uncertainty = 1 / Math.sqrt(posteriorMass);
+        // Use a deterministic posterior estimate so rerenders never reshuffle a feed just due to RNG.
+        const exploration = (0.65 * unwatched + 0.35 * freshness) * (0.72 * posteriorMean + 0.28 * uncertainty)
+          / Math.sqrt(1 + Math.max(0, Number(exposure[id]) || 0) * 0.35);
+        const creatorNovelty = creator && !positiveVectors.some(signal => creatorId(signal.item) === creator) ? 1 : 0;
+        const novelty = unwatched * Math.max(0, Math.min(1, 0.45 * creatorNovelty + 0.55 * (1 - Math.max(longTerm, creatorAffinity))));
+        const popularity = popularityById.get(id) ?? 0.35;
+        const durationSec = Math.max(0, Number(item.durationSec || item.duration) || 0);
+        const durationSimilarity = preferredDuration && durationSec
+          ? Math.exp(-Math.abs(Math.log(durationSec / preferredDuration)) / 1.2) : 0.5;
+        const durationFit = 0.5 * (1 - durationConfidence) + durationSimilarity * durationConfidence;
         const explicitNegative = allIds.has(id) || blocked.has(creator);
         const queryRelevance = Math.max(0, Math.min(1, 0.55 * queryLexical + 0.45 * querySemantic));
         const satisfactionBoost = Math.max(-1, Math.min(1, satisfaction + (signals.liked.has(id) ? 0.45 : 0)));
@@ -516,27 +585,45 @@
           creatorAffinity: Number(creatorAffinity.toFixed(4)),
           satisfactionBoost: Number(satisfactionBoost.toFixed(4)),
           thompsonExplorationBonus: Number(exploration.toFixed(4)),
-          negativeFeedbackPenalty: Number(Math.min(0.65, negative * 0.12).toFixed(4)),
+          freshness: Number(freshness.toFixed(4)),
+          popularity: Number(popularity.toFixed(4)),
+          durationFit: Number(durationFit.toFixed(4)),
+          novelty: Number(novelty.toFixed(4)),
+          personalizationConfidence: Number((1 - Math.exp(-positiveVectors.length / 6)).toFixed(4)),
+          negativeFeedbackPenalty: Number(Math.min(0.75, negative * 0.16).toFixed(4)),
           topMatchedSignals
         };
-        let score = weights.content * (surface === "up_next" ? momentum : longTerm)
+        let score = weights.content * (surface === "up_next" ? momentum : semanticTagSimilarity)
           + weights.longTerm * longTerm + weights.session * momentum
           + weights.satisfaction * satisfactionBoost + weights.exploration * exploration
           + weights.creator * creatorAffinity + weights.query * queryRelevance
-          - Math.min(0.65, negative * 0.12);
+          + weights.freshness * freshness + weights.popularity * popularity
+          + weights.durationFit * durationFit + weights.novelty * novelty
+          - Math.min(0.75, negative * 0.16);
         if (explicitNegative) score = -Infinity;
         return { item, id, creator, score, exploration, watched: watched.has(id), index: i, breakdown };
       }).sort((a, b) => b.score - a.score || a.index - b.index);
       const selected = [], creatorCounts = new Map(), pool = [...scored];
+      const diversityWeight = surface === "search" ? 0.035 : surface === "up_next" ? 0.095 : 0.085;
       while (pool.length && selected.length < items.length) {
-        let ix = pool.findIndex(row => !allIds.has(row.id) && !blocked.has(row.creator)
-          && (selected.length >= 20 || !row.creator || (creatorCounts.get(row.creator) || 0) < 2));
-        if (ix < 0) ix = pool.findIndex(row => !allIds.has(row.id) && !blocked.has(row.creator));
-        if (ix < 0) break;
-        const row = pool.splice(ix, 1)[0]; selected.push(row);
+        let bestIndex = -1, bestScore = -Infinity;
+        for (let i = 0; i < pool.length; i++) {
+          const row = pool[i];
+          if (allIds.has(row.id) || blocked.has(row.creator)) continue;
+          const maxRedundancy = selected.reduce((max, chosen) => Math.max(max,
+            Math.max(cosine(row.vector, chosen.vector),
+              semanticVectors[row.id] && semanticVectors[chosen.id] ? denseCosine(semanticVectors[row.id], semanticVectors[chosen.id]) : 0)), 0);
+          const creatorCount = row.creator ? creatorCounts.get(row.creator) || 0 : 0;
+          const creatorPenalty = creatorCount ? Math.min(surface === "up_next" ? 0.45 : 0.12, creatorCount * (surface === "up_next" ? 0.45 : selected.length < 8 ? 0.12 : 0.04)) : 0;
+          const redundancyPenalty = maxRedundancy * diversityWeight * (selected.length < 8 ? 1 : 0.55);
+          const adjusted = row.score - creatorPenalty - redundancyPenalty;
+          if (adjusted > bestScore) { bestScore = adjusted; bestIndex = i; row.breakdown.diversityPenalty = Number((creatorPenalty + redundancyPenalty).toFixed(4)); }
+        }
+        if (bestIndex < 0) break;
+        const row = pool.splice(bestIndex, 1)[0]; row.finalScore = bestScore; selected.push(row);
         if (row.creator) creatorCounts.set(row.creator, (creatorCounts.get(row.creator) || 0) + 1);
       }
-      return selected.map(row => ({ ...row.item, recommendationScore: row.score, recommendationExploration: row.exploration,
+      return selected.map(row => ({ ...row.item, recommendationScore: row.finalScore ?? row.score, recommendationExploration: row.exploration,
         recommendationSurface: surface, recommendationBreakdown: row.breakdown }));
     }
     async recordTranscriptTopics(item, cues, { source = "captions" } = {}) {

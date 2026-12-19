@@ -54,6 +54,50 @@ test('semantic vectors can bridge keyword gaps when the local model is available
   assert.ok(rows[0].recommendationBreakdown.semanticTagSimilarity > 0);
 });
 
+test('field-aware matching prioritizes title and tags over unrelated description boilerplate', async () => {
+  const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: storage }), random: () => 0.5 });
+  await engine.ready;
+  await engine.record('complete', video('watched', 'Sourdough bread baking starter'), { watchSeconds: 800 });
+  const rows = engine.rank([
+    { ...video('match', 'Sourdough starter troubleshooting'), description: 'A guide to sourdough starters and bread baking.' },
+    { ...video('noise', 'Daily city news roundup'), description: 'This video covers sourdough bread baking starter in a brief sponsor mention.' }
+  ], { surface: 'home' });
+  assert.equal(rows[0].id, 'match');
+});
+
+test('up next excludes the current video, deduplicates IDs, and diversifies redundant creators/topics', async () => {
+  const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: storage }), random: () => 0.5 });
+  await engine.ready;
+  const rows = engine.rank([
+    video('current', 'Acoustic guitar folk live', 'folk-channel'),
+    video('one', 'Acoustic guitar folk concert', 'folk-channel'),
+    video('one', 'Duplicate acoustic guitar folk concert', 'folk-channel'),
+    video('two', 'Folk guitar song performance', 'folk-channel'),
+    video('three', 'Beginner pottery wheel tutorial', 'pottery-channel')
+  ], { surface: 'up_next', currentVideoId: 'current' });
+  assert.equal(rows[0].id, 'one');
+  assert.equal(rows.filter(row => row.id === 'one').length, 1);
+  assert.equal(rows[1].id, 'three');
+  assert.ok(rows.every(row => Number.isFinite(row.recommendationBreakdown.diversityPenalty)));
+});
+
+test('quality priors are bounded, deterministic, and visible in recommendation explanations', async () => {
+  const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: storage }), random: () => 0.01 });
+  await engine.ready;
+  const candidates = [
+    { ...video('fresh', 'Fresh science discovery', 'science'), views: '25K views', publishedAt: '2026-11-29T00:00:00Z', durationSec: 600 },
+    { ...video('popular', 'Popular unrelated entertainment', 'entertainment'), views: 80000000, durationSec: 3600 }
+  ];
+  const options = { surface: 'home', history: [{ videoId: 'old', duration: 600, lastPosition: 540, completed: true }] };
+  const first = engine.rank(candidates, options);
+  const second = engine.rank(candidates, options);
+  assert.deepEqual(first.map(row => row.id), second.map(row => row.id));
+  for (const key of ['freshness', 'popularity', 'durationFit', 'novelty', 'personalizationConfidence', 'diversityPenalty']) {
+    assert.ok(Object.hasOwn(first[0].recommendationBreakdown, key), `missing ${key}`);
+    assert.ok(Number.isFinite(first[0].recommendationBreakdown[key]));
+  }
+});
+
 test('new-to-you ranking explains exploration and returns score components', async () => {
   const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: storage }), random: () => 0.5 });
   await engine.ready;
