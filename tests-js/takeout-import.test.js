@@ -32,7 +32,7 @@ test('parses quoted Takeout CSV and extracts YouTube video IDs from watch URLs',
 });
 
 test('imports Google Takeout watch-history HTML exports', async () => {
-  const html = `<!doctype html><div class="content-cell">Watched <a href="https://www.youtube.com/watch?v=abcdefghijk">A &amp; B: Night Sky</a><br/>From <a href="https://www.youtube.com/channel/UCcreator">Sky &amp; Space</a><br/>Dec 1, 2023, 8:15:00 PM UTC</div>`;
+  const html = `<!doctype html><div class="content-cell">Watched <a href="https://www.youtube.com/watch?v=abcdefghijk">A &amp; B: Night Sky</a><br/>From <a href="https://www.youtube.com/channel/UCcreator">Sky &amp; Space</a><br/>Dec 1, ${new Date().getFullYear()}, 8:15:00 PM UTC</div>`;
   const { parseHtmlRecords } = require('../takeout-import.js');
   const rows = parseHtmlRecords(html);
   assert.equal(rows.length, 1);
@@ -53,8 +53,22 @@ test('reads a compressed Takeout ZIP fully locally', async () => {
   const directory = Buffer.concat([central, name]); central.writeUInt32LE(local.length + name.length + compressed.length, 42);
   const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10); end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(local.length + name.length + compressed.length, 16);
   const zip = Buffer.concat([local, name, compressed, directory, end]);
-  const parsed = await parseGoogleTakeout({ name: 'takeout.zip', size: zip.length, slice: (start, end) => new Blob([zip.subarray(start, end)]) });
-  assert.equal(parsed.data.history[0].id, 'abcdefghijk');
+  const parsed = await parseGoogleTakeout([
+    { name: 'takeout.zip', size: zip.length, slice: (start, end) => new Blob([zip.subarray(start, end)]) },
+    { name: 'YouTube/history/watch-history.json', content: JSON.stringify([{ title: 'Watched another video', videoId: 'bcdefghijkl' }]) }
+  ]);
+  assert.deepEqual(parsed.data.history.map(row => row.id), ['abcdefghijk', 'bcdefghijkl']);
+});
+
+test('keeps only current-year watch history while retaining other Takeout records', async () => {
+  const year = new Date().getFullYear();
+  const rows = [
+    { title: 'Watched this year', titleUrl: 'https://www.youtube.com/watch?v=abcdefghijk', time: `${year}-02-04T10:00:00Z` },
+    { title: 'Watched last year', titleUrl: 'https://www.youtube.com/watch?v=bcdefghijkl', time: `${year - 1}-12-20T10:00:00Z` }
+  ];
+  const parsed = await parseGoogleTakeout([{ name: 'YouTube/history/watch-history.json', content: JSON.stringify(rows) }]);
+  assert.deepEqual(parsed.data.history.map(row => row.id), ['abcdefghijk']);
+  assert.equal(parsed.report.categoryCounts.history, 1);
 });
 
 test('bounds large history imports and yields between JSON batches', async () => {
@@ -73,7 +87,7 @@ test('reports a truncated Takeout ZIP with an actionable error instead of throwi
 
 test('normalizes Takeout history, subscriptions, comments, and playlist videos', async () => {
   const parsed = await parseGoogleTakeout([
-    { name: 'YouTube/history/watch-history.json', content: JSON.stringify([{ title: 'Watched Space documentary', titleUrl: 'https://www.youtube.com/watch?v=abcdefghijk', time: '2024-01-01T00:00:00Z' }]) },
+    { name: 'YouTube/history/watch-history.json', content: JSON.stringify([{ title: 'Watched Space documentary', titleUrl: 'https://www.youtube.com/watch?v=abcdefghijk', time: `${new Date().getFullYear()}-01-01T00:00:00Z` }]) },
     { name: 'YouTube/subscriptions/subscriptions.csv', content: 'Channel Id,Channel Title\nUCchannel,Space Channel\n' },
     { name: 'YouTube/comments/comments.json', content: JSON.stringify([{ comment: 'Great explanation', videoId: 'abcdefghijk', time: '2024-01-02T00:00:00Z' }]) },
     { name: 'YouTube/playlists/playlistItems.json', content: JSON.stringify([{ playlistTitle: 'Space videos', videoId: 'abcdefghijk', title: 'Space documentary' }]) }
