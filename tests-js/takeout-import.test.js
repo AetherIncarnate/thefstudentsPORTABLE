@@ -57,6 +57,16 @@ test('reads a compressed Takeout ZIP fully locally', async () => {
   assert.equal(parsed.data.history[0].id, 'abcdefghijk');
 });
 
+test('bounds large history imports and yields between JSON batches', async () => {
+  const rows = Array.from({ length: 10200 }, (_, index) => ({
+    title: `Watched History video ${index}`,
+    titleUrl: `https://www.youtube.com/watch?v=${index.toString(36).padStart(11, 'a')}`
+  }));
+  const parsed = await parseGoogleTakeout([{ name: 'YouTube/history/watch-history.json', content: JSON.stringify(rows) }]);
+  assert.equal(parsed.data.history.length, 10000);
+  assert.equal(parsed.report.categoryCounts.history, 10000);
+});
+
 test('reports a truncated Takeout ZIP with an actionable error instead of throwing a range crash', async () => {
   await assert.rejects(() => parseGoogleTakeout({ name: 'broken.zip', size: 10, slice: () => new Blob([new Uint8Array(10)]) }), /not a complete ZIP archive/);
 });

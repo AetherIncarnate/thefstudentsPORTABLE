@@ -6,7 +6,10 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
   const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
-  const MAX_UNCOMPRESSED_BYTES = 350 * 1024 * 1024;
+  const MAX_UNCOMPRESSED_BYTES = 96 * 1024 * 1024;
+  const MAX_ENTRY_UNCOMPRESSED_BYTES = 32 * 1024 * 1024;
+  const MAX_RECORDS_PER_CATEGORY = 10000;
+  const MAX_IMPORTED_COMMENTS = 3000;
   const MAX_ENTRIES = 6000;
   const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 
@@ -121,7 +124,7 @@
     const nested = Object.values(data).filter(value => value && typeof value === "object");
     return nested.length ? nested.flatMap(flattenRecords) : [data];
   }
-  async function unzip(file) {
+  async function unzip(file, onFile) {
     if (!file || !Number.isFinite(Number(file.size)) || typeof file.slice !== "function") throw new Error("This browser could not read the selected ZIP file.");
     if (file.size > MAX_ARCHIVE_BYTES) throw new Error(`Takeout ZIP is ${(file.size / 1048576).toFixed(0)} MB; the safe import limit is ${Math.round(MAX_ARCHIVE_BYTES / 1048576)} MB.`);
     const tailStart = Math.max(0, file.size - 65557), tail = new Uint8Array(await file.slice(tailStart).arrayBuffer());
@@ -137,7 +140,7 @@
     if (count > MAX_ENTRIES || directorySize > 64 * 1024 * 1024 || directorySize > file.size || directoryOffset + directorySize > file.size) throw new Error("Takeout ZIP directory is invalid or contains too many files.");
     const directory = new Uint8Array(await file.slice(directoryOffset, directoryOffset + directorySize).arrayBuffer());
     const view = new DataView(directory.buffer, directory.byteOffset, directory.byteLength), files = [], warnings = [];
-    let offset = 0, total = 0;
+    let offset = 0, total = 0, processed = 0;
     for (let n = 0; n < count; n++) {
       if (offset + 46 > directory.length || view.getUint32(offset, true) !== 0x02014b50) { warnings.push("Stopped at a malformed ZIP directory entry."); break; }
       const flags = view.getUint16(offset + 8, true), method = view.getUint16(offset + 10, true);
@@ -147,8 +150,9 @@
       if (entryEnd > directory.length) { warnings.push("Stopped at a truncated ZIP directory entry."); break; }
       const name = text(directory.subarray(offset + 46, offset + 46 + nameLength)); offset = entryEnd;
       if (name.endsWith("/") || !categoryFor(name)) continue;
+      if (uncompressedSize > MAX_ENTRY_UNCOMPRESSED_BYTES) { warnings.push(`Skipped large relevant file (${(uncompressedSize / 1048576).toFixed(1)} MB): ${name}`); continue; }
+      if (total + uncompressedSize > MAX_UNCOMPRESSED_BYTES) { warnings.push("Stopped reading relevant files at the Safari-safe 96 MB expanded-data limit."); break; }
       total += uncompressedSize;
-      if (uncompressedSize > MAX_UNCOMPRESSED_BYTES || total > MAX_UNCOMPRESSED_BYTES) throw new Error("Relevant Takeout files exceed the 350 MB expanded-data safety limit.");
       if ((flags & 1) !== 0) { warnings.push(`Skipped encrypted file: ${name}`); continue; }
       if (method !== 0 && method !== 8) { warnings.push(`Skipped unsupported compression for: ${name}`); continue; }
       const localHeader = new Uint8Array(await file.slice(localOffset, localOffset + 30).arrayBuffer());
@@ -167,69 +171,137 @@
           while (true) {
             const part = await reader.read(); if (part.done) break;
             size += part.value.byteLength;
-            if (size > uncompressedSize || size > MAX_UNCOMPRESSED_BYTES) { await reader.cancel(); throw new Error("Expanded size exceeds ZIP metadata."); }
+            if (size > uncompressedSize || size > MAX_ENTRY_UNCOMPRESSED_BYTES) { await reader.cancel(); throw new Error("Expanded file exceeds the per-file safety limit."); }
             chunks.push(part.value);
           }
           content = new Uint8Array(size); let cursor = 0;
           for (const chunk of chunks) { content.set(chunk, cursor); cursor += chunk.byteLength; }
         }
         if (uncompressedSize && content.byteLength !== uncompressedSize) { warnings.push(`Skipped size-mismatched file: ${name}`); continue; }
-        files.push({ name, content: text(content) });
+        const entry = { name, content: text(content) };
+        if (onFile) await onFile(entry); else files.push(entry);
+        processed++;
       } catch (error) { warnings.push(`Could not read ${name}: ${error?.message || "invalid data"}`); }
     }
-    if (!files.length && warnings.length) throw new Error(`No readable YouTube Takeout files were found. ${warnings.slice(0, 2).join(" ")}`);
-    files.warnings = warnings;
-    return files;
+    if (processed === 0 && warnings.length) throw new Error(`No readable YouTube Takeout files were found. ${warnings.slice(0, 2).join(" ")}`);
+    if (!onFile) files.warnings = warnings;
+    return warnings;
   }
-  async function parseGoogleTakeout(input) {
-    const files = Array.isArray(input) ? input : String(input?.name || "").toLowerCase().endsWith(".zip") ? await unzip(input) : [{ name: input?.name || "takeout.json", content: await input.text() }];
-    const data = { history: [], channels: [], comments: [], liveChats: [], music: [], likes: [], later: [], searches: [], playables: [], playlists: [], shopping: [], supportIssues: [], creatorDemographics: [], children: [], videoMetadata: [], videos: [] };
-    const counts = {}, importedVideos = new Map();
-    for (const file of files) {
-      const category = categoryFor(file.name); if (!category) continue;
-      let records;
-      try { records = /\.csv$/i.test(file.name) ? parseCsv(file.content) : /\.html?$/i.test(file.name) ? parseHtmlRecords(file.content) : flattenRecords(JSON.parse(file.content)); }
-      catch { continue; }
-      counts[category] = (counts[category] || 0) + records.length;
-      for (const row of records) {
-        if (category === "channels") {
-          const channelId = String(findValue(row, ["channelid", "channel_id", "id"]) || "").trim();
-          const title = String(findValue(row, ["channeltitle", "channel", "title", "name"]) || "").trim();
-          if (channelId || title) data.channels.push({ channelId, title, url: String(findValue(row, ["channelurl", "url", "link"]) || "") });
-          continue;
-        }
-        const video = videoRecord(row);
-        if (video) {
-          importedVideos.set(video.id, { ...(importedVideos.get(video.id) || {}), ...video });
-          if (["history", "music", "children", "playables", "likes", "later"].includes(category)) data[category].push(video);
-          else if (category === "comments") {
-            const body = String(findValue(row, ["comment", "text", "content"]) || "").trim();
-            if (body) data.comments.push({ video, text: body.slice(0, 4000), at: timestampOf(row) });
-          } else if (category === "liveChats") {
-            const message = String(findValue(row, ["message", "text", "content"]) || "").trim();
-            if (message) data.liveChats.push({ video, text: message.slice(0, 1000), at: timestampOf(row) });
-          } else if (category === "playlists") {
-            const name = String(findValue(row, ["playlisttitle", "playlistname", "playlist"]) || "Imported playlist").trim();
-            let playlist = data.playlists.find(item => item.name.toLowerCase() === name.toLowerCase());
-            if (!playlist) { playlist = { name, videos: [] }; data.playlists.push(playlist); }
-            playlist.videos.push(video);
-          } else if (["videos", "videoMetadata"].includes(category)) data[category].push(video);
-        } else if (category === "playlists") {
-          const name = String(findValue(row, ["playlisttitle", "playlistname", "playlist", "title"]) || "Imported playlist").trim();
-          const key = name.toLowerCase(); let playlist = data.playlists.find(item => item.name.toLowerCase() === key && !item.videos);
-          if (!playlist) { playlist = { name, videos: [] }; data.playlists.push(playlist); }
-        } else if (category === "comments") {
-          const body = String(findValue(row, ["comment", "text", "content"]) || "").trim(); if (body) data.comments.push({ video, text: body.slice(0, 4000), at: timestampOf(row) });
-        } else if (category === "liveChats") {
-          const message = String(findValue(row, ["message", "text", "content"]) || "").trim(); if (message) data.liveChats.push({ video, text: message.slice(0, 1000), at: timestampOf(row) });
-        } else if (category === "searches") {
-          const query = String(findValue(row, ["query", "searchquery", "title", "text"]) || "").trim(); if (query) data.searches.push({ query: query.slice(0, 200), at: timestampOf(row) });
-        } else data[category].push({ category, at: timestampOf(row) });
+  async function forEachJsonArrayRecord(source, onRecord) {
+    let index = source.charCodeAt(0) === 0xfeff ? 1 : 0;
+    while (/\s/.test(source[index] || "")) index++;
+    if (source[index] !== "[") return false;
+    let depth = 0, inString = false, escaped = false, record = "", parsedAny = false;
+    for (index++; index < source.length; index++) {
+      const ch = source[index];
+      if (depth === 0) {
+        if (ch === "{") { depth = 1; record = "{"; inString = false; escaped = false; }
+        else if (ch === "]") return true;
+        continue;
+      }
+      record += ch;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}" && --depth === 0) {
+        try {
+          const value = JSON.parse(record);
+          if (await onRecord(value) === false) return true;
+          parsedAny = true;
+          if (parsedAny % 500 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+        } catch { /* skip an invalid row while continuing the rest of the Takeout export */ }
+        record = "";
       }
     }
-    data.videos = [...importedVideos.values()];
-    for (const category of Object.keys(data)) data[category] = data[category].slice(0, 50000);
-    return { data, report: { filesRead: files.length, categoryCounts: counts, videosFound: data.videos.length, warnings: files.warnings || [], importedAt: Date.now() } };
+    return parsedAny;
+  }
+  async function parseGoogleTakeout(input) {
+    const data = { history: [], channels: [], comments: [], liveChats: [], music: [], likes: [], later: [], searches: [], playables: [], playlists: [], shopping: [], supportIssues: [], creatorDemographics: [], children: [], videoMetadata: [], videos: [] };
+    const counts = {}, warnings = [], playlistByName = new Map(); let filesRead = 0;
+    const push = (key, value) => { const limit = key === "comments" ? MAX_IMPORTED_COMMENTS : MAX_RECORDS_PER_CATEGORY; if (data[key] && data[key].length < limit) data[key].push(value); };
+    const processRecord = (category, row) => {
+      if (!row || typeof row !== "object") return;
+      if (category === "channels") {
+        const channelId = String(findValue(row, ["channelid", "channel_id", "id"]) || "").trim();
+        const title = String(findValue(row, ["channeltitle", "channel", "title", "name"]) || "").trim();
+        if (channelId || title) push("channels", { channelId, title, url: String(findValue(row, ["channelurl", "url", "link"]) || "") });
+        return;
+      }
+      const video = videoRecord(row);
+      if (video) {
+        if (["history", "music", "children", "playables", "likes", "later"].includes(category)) push(category, video);
+        else if (category === "comments") {
+          const body = String(findValue(row, ["comment", "text", "content"]) || "").trim();
+          if (body) push("comments", { video, text: body.slice(0, 4000), at: timestampOf(row) });
+        } else if (category === "liveChats") {
+          const message = String(findValue(row, ["message", "text", "content"]) || "").trim();
+          if (message) push("liveChats", { video, text: message.slice(0, 1000), at: timestampOf(row) });
+        } else if (category === "playlists") {
+          const name = String(findValue(row, ["playlisttitle", "playlistname", "playlist"]) || "Imported playlist").trim();
+          let playlist = playlistByName.get(name.toLowerCase());
+          if (!playlist && data.playlists.length < MAX_RECORDS_PER_CATEGORY) { playlist = { name, videos: [] }; data.playlists.push(playlist); playlistByName.set(name.toLowerCase(), playlist); }
+          if (playlist && playlist.videos.length < MAX_RECORDS_PER_CATEGORY) playlist.videos.push(video);
+        } else if (["videos", "videoMetadata"].includes(category)) push(category, video);
+      } else if (category === "playlists") {
+        const name = String(findValue(row, ["playlisttitle", "playlistname", "playlist", "title"]) || "Imported playlist").trim();
+        const key = name.toLowerCase();
+        if (!playlistByName.has(key) && data.playlists.length < MAX_RECORDS_PER_CATEGORY) {
+          const playlist = { name, videos: [] }; data.playlists.push(playlist); playlistByName.set(key, playlist);
+        }
+      } else if (category === "comments") {
+        const body = String(findValue(row, ["comment", "text", "content"]) || "").trim(); if (body) push("comments", { video: null, text: body.slice(0, 4000), at: timestampOf(row) });
+      } else if (category === "liveChats") {
+        const message = String(findValue(row, ["message", "text", "content"]) || "").trim(); if (message) push("liveChats", { video: null, text: message.slice(0, 1000), at: timestampOf(row) });
+      } else if (category === "searches") {
+        const query = String(findValue(row, ["query", "searchquery", "title", "text"]) || "").trim(); if (query) push("searches", { query: query.slice(0, 200), at: timestampOf(row) });
+      } else push(category, { category, at: timestampOf(row) });
+    };
+    const processFile = async file => {
+      filesRead++;
+      const category = categoryFor(file.name); if (!category) return;
+      let records = 0;
+      if (/\.csv$/i.test(file.name)) {
+        try { for (const row of parseCsv(file.content)) { processRecord(category, row); records++; } }
+        catch (error) { warnings.push(`Could not parse ${file.name}: ${error?.message || "invalid CSV"}`); }
+      } else if (/\.html?$/i.test(file.name)) {
+        try { for (const row of parseHtmlRecords(file.content)) { processRecord(category, row); records++; } }
+        catch (error) { warnings.push(`Could not parse ${file.name}: ${error?.message || "invalid HTML"}`); }
+      } else {
+        let parsedArray = false;
+        try { parsedArray = await forEachJsonArrayRecord(file.content, row => { if (records >= MAX_RECORDS_PER_CATEGORY) return false; processRecord(category, row); records++; }); }
+        catch (error) { warnings.push(`Could not parse rows in ${file.name}: ${error?.message || "invalid JSON"}`); }
+        if (!parsedArray) {
+          try { for (const row of flattenRecords(JSON.parse(file.content))) { processRecord(category, row); records++; } }
+          catch (error) { warnings.push(`Could not parse ${file.name}: ${error?.message || "invalid JSON"}`); }
+        }
+      }
+      counts[category] = (counts[category] || 0) + records;
+    };
+    if (Array.isArray(input)) {
+      for (const file of input) {
+        try {
+          const sourceFile = typeof file?.text === "function" ? file : file?.file;
+          if (sourceFile && Number(sourceFile.size) > MAX_ENTRY_UNCOMPRESSED_BYTES) { warnings.push(`Skipped large selected file (${(sourceFile.size / 1048576).toFixed(1)} MB): ${file.name || sourceFile.name}`); continue; }
+          const entry = typeof file?.text === "function" ? { name: file.name, content: await file.text() }
+            : file?.file && typeof file.file.text === "function" ? { name: file.name || file.file.name, content: await file.file.text() } : file;
+          if (entry?.content != null) await processFile(entry);
+        } catch (error) { warnings.push(`Could not read ${file?.name || "selected file"}: ${error?.message || "read failed"}`); }
+      }
+    } else if (String(input?.name || "").toLowerCase().endsWith(".zip")) {
+      const archiveWarnings = await unzip(input, processFile);
+      warnings.push(...archiveWarnings);
+    } else {
+      if (Number(input?.size) > MAX_ENTRY_UNCOMPRESSED_BYTES) throw new Error(`Selected file exceeds the ${(MAX_ENTRY_UNCOMPRESSED_BYTES / 1048576).toFixed(0)} MB safety limit. Use the ZIP importer or smaller exports.`);
+      try { await processFile({ name: input?.name || "takeout.json", content: await input.text() }); }
+      catch (error) { throw new Error(`Could not read the selected Takeout file: ${error?.message || "file read failed"}`); }
+    }
+    const videosFound = ["history", "children", "music", "likes", "later", "playables", "videos", "videoMetadata"].reduce((sum, key) => sum + data[key].length, 0);
+    return { data, report: { filesRead, categoryCounts: counts, videosFound, warnings, importedAt: Date.now() } };
   }
   return { parseCsv, parseHtmlRecords, categoryFor, videoRecord, parseGoogleTakeout, MAX_ARCHIVE_BYTES, MAX_UNCOMPRESSED_BYTES };
 });
