@@ -5,6 +5,9 @@ const { parseCsv, categoryFor, videoRecord, parseGoogleTakeout } = require('../t
 test('classifies requested Takeout export families', () => {
   const cases = {
     'YouTube and YouTube Music/history/watch-history.json': 'history',
+    'YouTube/search-history/search-history.json': 'searches',
+    'YouTube/likes/liked-videos.json': 'likes',
+    'YouTube/watch-later/watch-later.json': 'later',
     'YouTube/subscriptions/subscriptions.csv': 'channels',
     'YouTube/comments/comments.csv': 'comments',
     'YouTube/live chat/live-chat.json': 'liveChats',
@@ -50,8 +53,12 @@ test('reads a compressed Takeout ZIP fully locally', async () => {
   const directory = Buffer.concat([central, name]); central.writeUInt32LE(local.length + name.length + compressed.length, 42);
   const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10); end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(local.length + name.length + compressed.length, 16);
   const zip = Buffer.concat([local, name, compressed, directory, end]);
-  const parsed = await parseGoogleTakeout({ name: 'takeout.zip', size: zip.length, arrayBuffer: async () => zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.byteLength) });
+  const parsed = await parseGoogleTakeout({ name: 'takeout.zip', size: zip.length, slice: (start, end) => new Blob([zip.subarray(start, end)]) });
   assert.equal(parsed.data.history[0].id, 'abcdefghijk');
+});
+
+test('reports a truncated Takeout ZIP with an actionable error instead of throwing a range crash', async () => {
+  await assert.rejects(() => parseGoogleTakeout({ name: 'broken.zip', size: 10, slice: () => new Blob([new Uint8Array(10)]) }), /not a complete ZIP archive/);
 });
 
 test('normalizes Takeout history, subscriptions, comments, and playlist videos', async () => {

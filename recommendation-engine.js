@@ -733,11 +733,19 @@
       feed(data.history, "heartbeat");
       feed(data.children, "heartbeat");
       feed(data.music, "heartbeat", 25);
+      feed(data.likes, "like");
+      feed(data.later, "click");
       feed(data.videos, "click");
       feed(data.videoMetadata, "click");
       feed(data.playables, "click");
       for (const playlist of (data.playlists || []).slice(0, 5000)) feed(playlist.videos || [], "click");
       for (const row of [...(data.comments || []), ...(data.liveChats || [])].slice(0, 10000)) if (row.video?.id) insert("click", row.video, { timestamp: Number(row.at) });
+      for (const row of (data.searches || []).slice(0, 500)) {
+        const query = String(row.query || "").trim().slice(0, 160); if (!query) continue;
+        const key = normalizedText(query);
+        if (!(this.profile.searches || []).some(existing => normalizedText(existing.query) === key)) this.profile.searches.unshift({ query, at: Number(row.at) || this.clock() });
+      }
+      this.profile.searches = (this.profile.searches || []).slice(0, 60);
       for (const channel of (data.channels || []).slice(0, 5000)) {
         const channelId = String(channel.channelId || channel.id || "").trim();
         const title = String(channel.title || channel.channel || "").trim();
