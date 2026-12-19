@@ -58,6 +58,7 @@ test('reads a compressed Takeout ZIP fully locally', async () => {
     { name: 'YouTube/history/watch-history.json', content: JSON.stringify([{ title: 'Watched another video', videoId: 'bcdefghijkl' }]) }
   ]);
   assert.deepEqual(parsed.data.history.map(row => row.id), ['abcdefghijk', 'bcdefghijkl']);
+  assert.deepEqual(parsed.data.history.map(row => row.title), ['Space', 'another video']);
 });
 
 test('keeps only current-year watch history while retaining other Takeout records', async () => {
@@ -69,6 +70,20 @@ test('keeps only current-year watch history while retaining other Takeout record
   const parsed = await parseGoogleTakeout([{ name: 'YouTube/history/watch-history.json', content: JSON.stringify(rows) }]);
   assert.deepEqual(parsed.data.history.map(row => row.id), ['abcdefghijk']);
   assert.equal(parsed.report.categoryCounts.history, 1);
+});
+
+test('trims watch and search history to the most recent records', async () => {
+  const year = new Date().getFullYear();
+  const history = Array.from({ length: 10005 }, (_, i) => ({ title: `Watched ${i}`, videoId: `vid${String(i).padStart(8, '0')}`, time: new Date(Date.UTC(year, 0, 1) + i * 60000).toISOString() }));
+  const searches = Array.from({ length: 10005 }, (_, i) => ({ query: `query ${i}`, time: new Date(Date.UTC(year, 0, 1) + i * 60000).toISOString() }));
+  const parsed = await parseGoogleTakeout([
+    { name: 'YouTube/history/watch-history.json', content: JSON.stringify(history) },
+    { name: 'YouTube/search-history/search-history.json', content: JSON.stringify(searches) }
+  ]);
+  assert.equal(parsed.data.history.length, 10000);
+  assert.equal(parsed.data.searches.length, 10000);
+  assert.match(parsed.data.history[0].title, /10004$/);
+  assert.equal(parsed.data.searches[0].query, 'query 10004');
 });
 
 test('bounds large history imports and yields between JSON batches', async () => {

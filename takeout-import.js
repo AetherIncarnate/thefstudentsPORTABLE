@@ -83,7 +83,8 @@
   }
   function videoRecord(row) {
     if (!row || typeof row !== "object") return null;
-    const title = String(findValue(row, ["title", "videotitle", "name"]) || "").replace(/^Watched\s+/i, "").trim();
+    const rawTitle = findValue(row, ["title", "videotitle", "name"]);
+    const title = String(rawTitle || "").replace(/^Watched\s+/i, "").trim();
     const link = findValue(row, ["titleurl", "videourl", "url", "link", "videoid", "video_id", "id"]);
     const id = urlVideoId(link) || urlVideoId(findValue(row, ["videoid", "video_id", "id"]));
     if (!id) return null;
@@ -279,7 +280,14 @@
     const data = { history: [], channels: [], comments: [], liveChats: [], music: [], likes: [], later: [], searches: [], playables: [], playlists: [], shopping: [], supportIssues: [], creatorDemographics: [], children: [], videoMetadata: [], videos: [] };
     const counts = {}, warnings = [], playlistByName = new Map(); let filesRead = 0, filteredOldHistory = 0;
     const currentYear = new Date().getFullYear();
-    const push = (key, value) => { const limit = key === "comments" ? MAX_IMPORTED_COMMENTS : MAX_RECORDS_PER_CATEGORY; if (data[key] && data[key].length < limit) data[key].push(value); };
+    const push = (key, value) => {
+      const limit = key === "comments" ? MAX_IMPORTED_COMMENTS : MAX_RECORDS_PER_CATEGORY;
+      if (!data[key]) return;
+      if (key === "history" || key === "searches") {
+        data[key].push(value);
+        if (data[key].length > limit * 2) data[key].sort((a, b) => (b.lastWatched || b.at || 0) - (a.lastWatched || a.at || 0)).length = limit;
+      } else if (data[key].length < limit) data[key].push(value);
+    };
     const processRecord = (category, row) => {
       if (!row || typeof row !== "object") return false;
       if (category === "history" || category === "children") {
@@ -329,9 +337,9 @@
       if (file.contentStream) {
         try {
           const result = await scanJsonArrayStream(file.contentStream, row => {
-            if (records >= MAX_RECORDS_PER_CATEGORY) return false;
+            if (records >= MAX_RECORDS_PER_CATEGORY && category !== "history" && category !== "searches") return false;
             if (processRecord(category, row) !== false) records++;
-            return records < MAX_RECORDS_PER_CATEGORY;
+            return records < MAX_RECORDS_PER_CATEGORY || category === "history" || category === "searches";
           });
           if (!result.parsed) warnings.push(`Could not incrementally parse ${file.name}; its JSON root must be an array.`);
         } catch (error) { warnings.push(`Could not stream ${file.name}: ${error?.message || "invalid JSON"}`); }
@@ -343,10 +351,10 @@
         catch (error) { warnings.push(`Could not parse ${file.name}: ${error?.message || "invalid HTML"}`); }
       } else {
         let parsedArray = false;
-        try { parsedArray = await forEachJsonArrayRecord(file.content, row => { if (records >= MAX_RECORDS_PER_CATEGORY) return false; if (processRecord(category, row) !== false) records++; return records < MAX_RECORDS_PER_CATEGORY; }); }
+        try { parsedArray = await forEachJsonArrayRecord(file.content, row => { if (records >= MAX_RECORDS_PER_CATEGORY && category !== "history" && category !== "searches") return false; if (processRecord(category, row) !== false) records++; return records < MAX_RECORDS_PER_CATEGORY || category === "history" || category === "searches"; }); }
         catch (error) { warnings.push(`Could not parse rows in ${file.name}: ${error?.message || "invalid JSON"}`); }
         if (!parsedArray) {
-          try { for (const row of flattenRecords(JSON.parse(file.content))) { if (records >= MAX_RECORDS_PER_CATEGORY) break; if (processRecord(category, row) !== false) records++; } }
+          try { for (const row of flattenRecords(JSON.parse(file.content))) { if (records >= MAX_RECORDS_PER_CATEGORY && category !== "history" && category !== "searches") break; if (processRecord(category, row) !== false) records++; } }
           catch (error) { warnings.push(`Could not parse ${file.name}: ${error?.message || "invalid JSON"}`); }
         }
       }
@@ -381,6 +389,12 @@
         if (isJson && Number(input?.size) > MAX_ENTRY_UNCOMPRESSED_BYTES && typeof input.stream === "function") await processFile({ name, contentStream: input.stream() });
         else await processFile({ name, content: await input.text() });
       } catch (error) { throw new Error(`Could not read the selected Takeout file: ${error?.message || "file read failed"}`); }
+    }
+    for (const key of ["history", "searches"]) {
+      data[key].sort((a, b) => (b.lastWatched || b.at || 0) - (a.lastWatched || a.at || 0));
+      if (data[key].length > MAX_RECORDS_PER_CATEGORY) data[key].length = MAX_RECORDS_PER_CATEGORY;
+      if ((counts[key] || 0) > MAX_RECORDS_PER_CATEGORY) warnings.push(`Kept the ${MAX_RECORDS_PER_CATEGORY.toLocaleString()} most recent ${key === "history" ? "watch-history entries" : "search-history entries"}.`);
+      counts[key] = Math.min(counts[key] || 0, MAX_RECORDS_PER_CATEGORY);
     }
     if (filteredOldHistory) warnings.push(`Ignored ${filteredOldHistory} watch-history entries older than ${currentYear}.`);
     const videosFound = ["history", "children", "music", "likes", "later", "playables", "videos", "videoMetadata"].reduce((sum, key) => sum + data[key].length, 0);
