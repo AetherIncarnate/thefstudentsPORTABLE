@@ -6,8 +6,9 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
   const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
-  const MAX_UNCOMPRESSED_BYTES = 96 * 1024 * 1024;
+  const MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024;
   const MAX_ENTRY_UNCOMPRESSED_BYTES = 32 * 1024 * 1024;
+  const MAX_JSON_STREAM_BYTES = 512 * 1024 * 1024;
   const MAX_RECORDS_PER_CATEGORY = 10000;
   const MAX_IMPORTED_COMMENTS = 3000;
   const MAX_ENTRIES = 6000;
@@ -124,6 +125,54 @@
     const nested = Object.values(data).filter(value => value && typeof value === "object");
     return nested.length ? nested.flatMap(flattenRecords) : [data];
   }
+  async function scanJsonArrayStream(stream, onRecord) {
+    const reader = stream.getReader(), decoder = new TextDecoder();
+    let started = false, done = false, depth = 0, inString = false, escaped = false, record = "", parsedAny = false, rows = 0;
+    const consume = async chunk => {
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+        if (!started) {
+          if (ch === "[") { started = true; continue; }
+          if (ch === "\ufeff" || /\s/.test(ch)) continue;
+          done = true;
+          return false;
+        }
+        if (depth === 0) {
+          if (ch === "]") { done = true; return true; }
+          if (ch === "{") { depth = 1; record = "{"; inString = false; escaped = false; }
+          continue;
+        }
+        record += ch;
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (ch === "\\") escaped = true;
+          else if (ch === '\"') inString = false;
+          continue;
+        }
+        if (ch === '\"') inString = true;
+        else if (ch === "{") depth++;
+        else if (ch === "}" && --depth === 0) {
+          try {
+            const row = JSON.parse(record);
+            if (await onRecord(row) === false) { done = true; return true; }
+            parsedAny = true; rows++;
+            if (rows % 500 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+          } catch { /* Ignore a malformed individual history row. */ }
+          record = "";
+        }
+      }
+      return true;
+    };
+    try {
+      while (!done) {
+        const part = await reader.read(); if (part.done) break;
+        if (!(await consume(decoder.decode(part.value, { stream: true })))) return { parsed: false, rows };
+      }
+      if (!done) await consume(decoder.decode());
+      if (!started) { done = true; return { parsed: false, rows }; }
+      return { parsed: parsedAny || done, rows };
+    } finally { if (done) await reader.cancel().catch(() => {}); }
+  }
   async function unzip(file, onFile) {
     if (!file || !Number.isFinite(Number(file.size)) || typeof file.slice !== "function") throw new Error("This browser could not read the selected ZIP file.");
     if (file.size > MAX_ARCHIVE_BYTES) throw new Error(`Takeout ZIP is ${(file.size / 1048576).toFixed(0)} MB; the safe import limit is ${Math.round(MAX_ARCHIVE_BYTES / 1048576)} MB.`);
@@ -150,8 +199,9 @@
       if (entryEnd > directory.length) { warnings.push("Stopped at a truncated ZIP directory entry."); break; }
       const name = text(directory.subarray(offset + 46, offset + 46 + nameLength)); offset = entryEnd;
       if (name.endsWith("/") || !categoryFor(name)) continue;
-      if (uncompressedSize > MAX_ENTRY_UNCOMPRESSED_BYTES) { warnings.push(`Skipped large relevant file (${(uncompressedSize / 1048576).toFixed(1)} MB): ${name}`); continue; }
-      if (total + uncompressedSize > MAX_UNCOMPRESSED_BYTES) { warnings.push("Stopped reading relevant files at the Safari-safe 96 MB expanded-data limit."); break; }
+      const isJson = /\.json$/i.test(name);
+      if (uncompressedSize > MAX_ENTRY_UNCOMPRESSED_BYTES && (!isJson || uncompressedSize > MAX_JSON_STREAM_BYTES)) { warnings.push(`Skipped large non-streamable file (${(uncompressedSize / 1048576).toFixed(1)} MB): ${name}`); continue; }
+      if (total + uncompressedSize > MAX_UNCOMPRESSED_BYTES) { warnings.push("Stopped reading relevant files at the 512 MB expanded-data limit."); break; }
       total += uncompressedSize;
       if ((flags & 1) !== 0) { warnings.push(`Skipped encrypted file: ${name}`); continue; }
       if (method !== 0 && method !== 8) { warnings.push(`Skipped unsupported compression for: ${name}`); continue; }
@@ -161,22 +211,27 @@
       const dataStart = localOffset + 30 + localView.getUint16(26, true) + localView.getUint16(28, true);
       if (dataStart + compressedSize > file.size) { warnings.push(`Skipped truncated file: ${name}`); continue; }
       try {
-        const compressed = new Uint8Array(await file.slice(dataStart, dataStart + compressedSize).arrayBuffer());
-        let content;
-        if (method === 0) content = compressed;
-        else {
-          if (typeof DecompressionStream === "undefined") throw new Error("Deflate decompression is unavailable in this browser.");
-          const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
-          const reader = stream.getReader(), chunks = []; let size = 0;
-          while (true) {
-            const part = await reader.read(); if (part.done) break;
-            size += part.value.byteLength;
-            if (size > uncompressedSize || size > MAX_ENTRY_UNCOMPRESSED_BYTES) { await reader.cancel(); throw new Error("Expanded file exceeds the per-file safety limit."); }
-            chunks.push(part.value);
-          }
-          content = new Uint8Array(size); let cursor = 0;
-          for (const chunk of chunks) { content.set(chunk, cursor); cursor += chunk.byteLength; }
+        if (typeof file.slice(localOffset, localOffset + 30).stream !== "function") throw new Error("Streaming file reads are not available in this Safari version.");
+        let stream = file.slice(dataStart, dataStart + compressedSize).stream();
+        if (method === 8) {
+          if (typeof DecompressionStream === "undefined") throw new Error("This Safari version cannot decompress ZIP entries; extract the ZIP and select the JSON files instead.");
+          try { stream = stream.pipeThrough(new DecompressionStream("deflate-raw")); }
+          catch { throw new Error("This Safari version does not support raw ZIP deflate; extract the ZIP and select the JSON files instead."); }
         }
+        if (isJson && onFile) {
+          await onFile({ name, contentStream: stream });
+          processed++;
+          continue;
+        }
+        const reader = stream.getReader(), chunks = []; let size = 0;
+        while (true) {
+          const part = await reader.read(); if (part.done) break;
+          size += part.value.byteLength;
+          if (size > uncompressedSize || size > MAX_ENTRY_UNCOMPRESSED_BYTES) { await reader.cancel(); throw new Error("Expanded non-JSON file exceeds the per-file safety limit."); }
+          chunks.push(part.value);
+        }
+        const content = new Uint8Array(size); let cursor = 0;
+        for (const chunk of chunks) { content.set(chunk, cursor); cursor += chunk.byteLength; }
         if (uncompressedSize && content.byteLength !== uncompressedSize) { warnings.push(`Skipped size-mismatched file: ${name}`); continue; }
         const entry = { name, content: text(content) };
         if (onFile) await onFile(entry); else files.push(entry);
@@ -222,15 +277,20 @@
   }
   async function parseGoogleTakeout(input) {
     const data = { history: [], channels: [], comments: [], liveChats: [], music: [], likes: [], later: [], searches: [], playables: [], playlists: [], shopping: [], supportIssues: [], creatorDemographics: [], children: [], videoMetadata: [], videos: [] };
-    const counts = {}, warnings = [], playlistByName = new Map(); let filesRead = 0;
+    const counts = {}, warnings = [], playlistByName = new Map(); let filesRead = 0, filteredOldHistory = 0;
+    const currentYear = new Date().getFullYear();
     const push = (key, value) => { const limit = key === "comments" ? MAX_IMPORTED_COMMENTS : MAX_RECORDS_PER_CATEGORY; if (data[key] && data[key].length < limit) data[key].push(value); };
     const processRecord = (category, row) => {
-      if (!row || typeof row !== "object") return;
+      if (!row || typeof row !== "object") return false;
+      if (category === "history" || category === "children") {
+        const watchedAt = timestampOf(row);
+        if (watchedAt && new Date(watchedAt).getFullYear() !== currentYear) { filteredOldHistory++; return false; }
+      }
       if (category === "channels") {
         const channelId = String(findValue(row, ["channelid", "channel_id", "id"]) || "").trim();
         const title = String(findValue(row, ["channeltitle", "channel", "title", "name"]) || "").trim();
         if (channelId || title) push("channels", { channelId, title, url: String(findValue(row, ["channelurl", "url", "link"]) || "") });
-        return;
+        return true;
       }
       const video = videoRecord(row);
       if (video) {
@@ -260,23 +320,33 @@
       } else if (category === "searches") {
         const query = String(findValue(row, ["query", "searchquery", "title", "text"]) || "").trim(); if (query) push("searches", { query: query.slice(0, 200), at: timestampOf(row) });
       } else push(category, { category, at: timestampOf(row) });
+      return true;
     };
     const processFile = async file => {
       filesRead++;
       const category = categoryFor(file.name); if (!category) return;
       let records = 0;
-      if (/\.csv$/i.test(file.name)) {
-        try { for (const row of parseCsv(file.content)) { processRecord(category, row); records++; } }
+      if (file.contentStream) {
+        try {
+          const result = await scanJsonArrayStream(file.contentStream, row => {
+            if (records >= MAX_RECORDS_PER_CATEGORY) return false;
+            if (processRecord(category, row) !== false) records++;
+            return records < MAX_RECORDS_PER_CATEGORY;
+          });
+          if (!result.parsed) warnings.push(`Could not incrementally parse ${file.name}; its JSON root must be an array.`);
+        } catch (error) { warnings.push(`Could not stream ${file.name}: ${error?.message || "invalid JSON"}`); }
+      } else if (/\.csv$/i.test(file.name)) {
+        try { for (const row of parseCsv(file.content)) { if (processRecord(category, row) !== false) records++; } }
         catch (error) { warnings.push(`Could not parse ${file.name}: ${error?.message || "invalid CSV"}`); }
       } else if (/\.html?$/i.test(file.name)) {
-        try { for (const row of parseHtmlRecords(file.content)) { processRecord(category, row); records++; } }
+        try { for (const row of parseHtmlRecords(file.content)) { if (processRecord(category, row) !== false) records++; } }
         catch (error) { warnings.push(`Could not parse ${file.name}: ${error?.message || "invalid HTML"}`); }
       } else {
         let parsedArray = false;
-        try { parsedArray = await forEachJsonArrayRecord(file.content, row => { if (records >= MAX_RECORDS_PER_CATEGORY) return false; processRecord(category, row); records++; }); }
+        try { parsedArray = await forEachJsonArrayRecord(file.content, row => { if (records >= MAX_RECORDS_PER_CATEGORY) return false; if (processRecord(category, row) !== false) records++; return records < MAX_RECORDS_PER_CATEGORY; }); }
         catch (error) { warnings.push(`Could not parse rows in ${file.name}: ${error?.message || "invalid JSON"}`); }
         if (!parsedArray) {
-          try { for (const row of flattenRecords(JSON.parse(file.content))) { processRecord(category, row); records++; } }
+          try { for (const row of flattenRecords(JSON.parse(file.content))) { if (records >= MAX_RECORDS_PER_CATEGORY) break; if (processRecord(category, row) !== false) records++; } }
           catch (error) { warnings.push(`Could not parse ${file.name}: ${error?.message || "invalid JSON"}`); }
         }
       }
@@ -286,20 +356,33 @@
       for (const file of input) {
         try {
           const sourceFile = typeof file?.text === "function" ? file : file?.file;
-          if (sourceFile && Number(sourceFile.size) > MAX_ENTRY_UNCOMPRESSED_BYTES) { warnings.push(`Skipped large selected file (${(sourceFile.size / 1048576).toFixed(1)} MB): ${file.name || sourceFile.name}`); continue; }
-          const entry = typeof file?.text === "function" ? { name: file.name, content: await file.text() }
-            : file?.file && typeof file.file.text === "function" ? { name: file.name || file.file.name, content: await file.file.text() } : file;
-          if (entry?.content != null) await processFile(entry);
+          const name = file?.name || sourceFile?.name || "";
+          if (String(name).toLowerCase().endsWith(".zip")) {
+            const archiveWarnings = await unzip(sourceFile || file, processFile);
+            warnings.push(...archiveWarnings);
+            continue;
+          }
+          const isJson = /\.json$/i.test(name);
+          if (sourceFile && Number(sourceFile.size) > MAX_ENTRY_UNCOMPRESSED_BYTES && (!isJson || Number(sourceFile.size) > MAX_JSON_STREAM_BYTES)) { warnings.push(`Skipped oversized selected file (${(sourceFile.size / 1048576).toFixed(1)} MB): ${name}`); continue; }
+          let entry = file;
+          if (sourceFile && isJson && Number(sourceFile.size) > MAX_ENTRY_UNCOMPRESSED_BYTES && typeof sourceFile.stream === "function") entry = { name, contentStream: sourceFile.stream() };
+          else if (typeof file?.text === "function") entry = { name, content: await file.text() };
+          else if (file?.file && typeof file.file.text === "function") entry = { name, content: await file.file.text() };
+          if (entry?.content != null || entry?.contentStream) await processFile(entry);
         } catch (error) { warnings.push(`Could not read ${file?.name || "selected file"}: ${error?.message || "read failed"}`); }
       }
     } else if (String(input?.name || "").toLowerCase().endsWith(".zip")) {
       const archiveWarnings = await unzip(input, processFile);
       warnings.push(...archiveWarnings);
     } else {
-      if (Number(input?.size) > MAX_ENTRY_UNCOMPRESSED_BYTES) throw new Error(`Selected file exceeds the ${(MAX_ENTRY_UNCOMPRESSED_BYTES / 1048576).toFixed(0)} MB safety limit. Use the ZIP importer or smaller exports.`);
-      try { await processFile({ name: input?.name || "takeout.json", content: await input.text() }); }
-      catch (error) { throw new Error(`Could not read the selected Takeout file: ${error?.message || "file read failed"}`); }
+      const name = input?.name || "takeout.json", isJson = /\.json$/i.test(name);
+      if (Number(input?.size) > MAX_ENTRY_UNCOMPRESSED_BYTES && (!isJson || Number(input?.size) > MAX_JSON_STREAM_BYTES)) throw new Error(`Selected file exceeds the safe per-file limit. Select a ZIP or smaller files; large JSON arrays can be streamed up to ${(MAX_JSON_STREAM_BYTES / 1048576).toFixed(0)} MB.`);
+      try {
+        if (isJson && Number(input?.size) > MAX_ENTRY_UNCOMPRESSED_BYTES && typeof input.stream === "function") await processFile({ name, contentStream: input.stream() });
+        else await processFile({ name, content: await input.text() });
+      } catch (error) { throw new Error(`Could not read the selected Takeout file: ${error?.message || "file read failed"}`); }
     }
+    if (filteredOldHistory) warnings.push(`Ignored ${filteredOldHistory} watch-history entries older than ${currentYear}.`);
     const videosFound = ["history", "children", "music", "likes", "later", "playables", "videos", "videoMetadata"].reduce((sum, key) => sum + data[key].length, 0);
     return { data, report: { filesRead, categoryCounts: counts, videosFound, warnings, importedAt: Date.now() } };
   }
