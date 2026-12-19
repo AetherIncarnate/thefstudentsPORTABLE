@@ -155,6 +155,20 @@ test('Up Next favors continuation matches in the first slots and keeps multiple 
   assert.ok(rows.every(row => Number.isFinite(row.recommendationScore)));
 });
 
+test('Takeout watch history and subscriptions become local recommendation signals', async () => {
+  const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: storage }), random: () => 0.5 });
+  await engine.ready;
+  const imported = await engine.importTakeoutSignals({
+    history: [{ id: 'takeoutvid01', title: 'Astrophotography night sky tutorial', channel: 'Sky Lab', channelId: 'UCsky', at: Date.now(), watchSeconds: 420 }],
+    channels: [{ channelId: 'UCscience', title: 'Science Channel' }],
+    playlists: [{ name: 'Space', videos: [{ id: 'takeoutvid02', title: 'Deep space telescope images', channelId: 'UCspace' }] }]
+  });
+  assert.equal(imported.importedSignals, 3);
+  assert.ok(engine.getProfile().events.some(event => event.type === 'subscribe'));
+  assert.ok(engine.getProfile().events.some(event => event.videoId === 'takeoutvid01' && event.type === 'heartbeat'));
+  assert.ok(engine.getInterestChips().some(chip => chip.kind === 'creator' && chip.label === 'Science Channel'));
+});
+
 test('new-to-you ranking explains exploration and returns score components', async () => {
   const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: storage }), random: () => 0.5 });
   await engine.ready;
