@@ -98,6 +98,21 @@ test('quality priors are bounded, deterministic, and visible in recommendation e
   }
 });
 
+test('optional music exclusion filters high-confidence music formats without hiding adjacent videos', async () => {
+  const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: storage }), random: () => 0.5 });
+  await engine.ready;
+  const candidates = [
+    { ...video('track', 'Artist - Official Music Video', 'label'), categoryId: '10' },
+    video('lesson', 'How to play guitar: beginner lesson', 'teacher'),
+    video('review', 'My review of the new album', 'reviewer'),
+    video('concert', 'Live concert full performance', 'venue')
+  ];
+  const filtered = engine.rank(candidates, { surface: 'home', excludeMusic: true });
+  assert.deepEqual(filtered.map(row => row.id), ['lesson']);
+  assert.equal(engine.rank(candidates, { surface: 'home' }).length, 4);
+  assert.equal(engine.rank(candidates, { surface: 'search', excludeMusic: true }).length, 4);
+});
+
 test('new-to-you ranking explains exploration and returns score components', async () => {
   const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: storage }), random: () => 0.5 });
   await engine.ready;

@@ -90,6 +90,25 @@
   }
   function creatorId(item) { return String(item.channelId || item.creatorId || item.channel || item.creator || "").trim().toLowerCase(); }
   function videoId(item) { return String(item.id || item.videoId || "").trim(); }
+  const MUSIC_CATEGORY_IDS = new Set(["10", "music"]);
+  const MUSIC_TITLE_PATTERNS = [
+    /\b(?:official\s+)?(?:music\s+video|lyric\s+video|audio\s+only|official\s+audio)\b/i,
+    /\b(?:full\s+)?(?:album|ep|soundtrack|mixtape)\b/i,
+    /\b(?:live\s+)?concert\b/i,
+    /\b(?:official\s+)?(?:single|track)\s*(?:\(|$)/i
+  ];
+  function isMusicRecommendation(item) {
+    if (!item || typeof item !== "object") return false;
+    const category = String(item.categoryId ?? item.category ?? item.videoCategory ?? "").trim().toLowerCase();
+    if (MUSIC_CATEGORY_IDS.has(category)) return true;
+    const title = normalizedText(item.title || item.name || "");
+    const tags = normalizedText([...(Array.isArray(item.tags) ? item.tags : []), ...(Array.isArray(item.topicTags) ? item.topicTags : [])].join(" "));
+    const metadata = normalizedText([item.genre, item.type, item.contentType, item.mediaType].join(" "));
+    if (/\b(?:music|song|songs|soundtrack|album|concert|music video)\b/.test(metadata)) return true;
+    if (MUSIC_TITLE_PATTERNS.some(pattern => pattern.test(title))) return true;
+    // Only high-confidence signals: don't remove tutorials or reviews merely because they mention music.
+    return /\b(?:music video|official audio|lyric video|full album|live concert|cover song|karaoke)\b/.test(`${title} ${tags}`);
+  }
   function parseCount(value) {
     if (Number.isFinite(value)) return Math.max(0, value);
     const text = String(value || "").trim().replace(/,/g, "");
@@ -452,9 +471,9 @@
       const semanticVectors = Object.fromEntries([...this.embeddingVectors.entries()]);
       return this.rank(items, { ...options, semanticVectors, queryVector: queryKey ? semanticVectors[queryKey] : null });
     }
-    rank(candidates, { surface = "home", currentVideoId = null, currentItem = null, queryText = "", queryVector = null, semanticVectors = {}, history = [], likes = [], disliked = [], notInterested = [], blockedCreators = [] } = {}) {
+    rank(candidates, { surface = "home", currentVideoId = null, currentItem = null, queryText = "", queryVector = null, semanticVectors = {}, history = [], likes = [], disliked = [], notInterested = [], blockedCreators = [], excludeMusic = false } = {}) {
       const uniqueItems = new Map();
-      for (const item of candidates || []) if (validItem(item) && !uniqueItems.has(videoId(item))) uniqueItems.set(videoId(item), item);
+      for (const item of candidates || []) if (validItem(item) && !(excludeMusic && surface !== "search" && isMusicRecommendation(item)) && !uniqueItems.has(videoId(item))) uniqueItems.set(videoId(item), item);
       const items = [...uniqueItems.values()];
       if (!items.length) return [];
       if (!Object.keys(semanticVectors).length && this.embeddingVectors.size) semanticVectors = Object.fromEntries(this.embeddingVectors);
