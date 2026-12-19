@@ -336,7 +336,7 @@
       if (type === "not_interested" || type === "dont_recommend_channel" || type === "dislike" || type === "skip") this.reward(id, creator, 0);
       if (type === "heartbeat" && event.watchSeconds > 0) this.reward(id, creator, Math.min(1, event.watchSeconds / 60));
       if (type === "bounce" || (type === "heartbeat" && event.watchSeconds > 0 && event.watchSeconds < 10)) this.reward(id, creator, 0);
-      return this.persist();
+      return details.persist === false ? Promise.resolve(true) : this.persist();
     }
     reward(id, creator, reward) {
       const keys = [String(id), creator && `creator:${creator}`].filter(Boolean);
@@ -363,7 +363,7 @@
         for (const word of new Set(words)) if (!stop.has(word) && word.length > 2) topics.set(word, (topics.get(word) || 0) + weight);
       };
       for (const event of this.profile.events) {
-        if (!["heartbeat", "complete", "like"].includes(event.type)) continue;
+        if (!["heartbeat", "complete", "like", "subscribe"].includes(event.type)) continue;
         const item = this.profile.catalog[event.videoId]; if (item) addItem(item, Math.max(0.1, Math.min(1, event.watchSeconds / 60 || 0.4)));
       }
       for (const row of history) addItem({ ...row, id: row.videoId || row.id }, 0.7);
@@ -420,9 +420,9 @@
         const item = this.profile.catalog[event.videoId]; if (!item) continue;
         const ageDays = Math.max(0, (now - Number(event.at || now)) / DAY), decay = Math.exp(-ageDays / (event.type === "like" ? 120 : 45));
         const seconds = Math.max(0, Number(event.watchSeconds) || 0);
-        if (["heartbeat", "complete", "like", "click"].includes(event.type)) {
+        if (["heartbeat", "complete", "like", "click", "subscribe"].includes(event.type)) {
           const weight = event.type === "like" ? 2.2 : event.type === "complete" ? 1.65
-            : event.type === "heartbeat" ? 0.35 + 0.65 * Math.min(1, seconds / 90) : 0.12;
+            : event.type === "subscribe" ? 1.25 : event.type === "heartbeat" ? 0.35 + 0.65 * Math.min(1, seconds / 90) : 0.12;
           mergeSignal(positiveById, item, weight * decay, event.type);
         }
         if (["skip", "bounce", "not_interested", "dislike"].includes(event.type)) {
@@ -712,6 +712,41 @@
         transcriptTopicSource: String(source).slice(0, 40), transcriptTopicsUpdatedAt: this.clock() };
       await this.persist();
       return topics;
+    }
+    async importTakeoutSignals(data = {}) {
+      await this.ready;
+      let imported = 0;
+      const importedEvents = (this.profile.events || []).filter(event => event.surface === "takeout_import");
+      const seen = new Set(importedEvents.map(event => `${event.type}:${event.videoId}:${event.at}`));
+      const seenWithoutSourceTime = new Set(importedEvents.map(event => `${event.type}:${event.videoId}`));
+      const insert = (type, item, details = {}) => {
+        const id = videoId(item); if (!id || imported >= 10000) return;
+        const at = Number(details.timestamp) || 0, key = `${type}:${id}:${at}`;
+        if (seen.has(key) || (!at && seenWithoutSourceTime.has(`${type}:${id}`))) return;
+        seen.add(key); seenWithoutSourceTime.add(`${type}:${id}`);
+        this.recordReady(type, item, { ...details, timestamp: at || this.clock(), surface: "takeout_import", persist: false });
+        imported++;
+      };
+      const feed = (rows, type, defaultSeconds = 0) => {
+        for (const row of (rows || []).slice(0, 10000)) insert(type, row, { timestamp: Number(row.at || row.lastWatched), watchSeconds: Math.max(defaultSeconds, Number(row.watchSeconds) || 0) });
+      };
+      feed(data.history, "heartbeat");
+      feed(data.children, "heartbeat");
+      feed(data.music, "heartbeat", 25);
+      feed(data.videos, "click");
+      feed(data.videoMetadata, "click");
+      feed(data.playables, "click");
+      for (const playlist of (data.playlists || []).slice(0, 5000)) feed(playlist.videos || [], "click");
+      for (const row of [...(data.comments || []), ...(data.liveChats || [])].slice(0, 10000)) if (row.video?.id) insert("click", row.video, { timestamp: Number(row.at) });
+      for (const channel of (data.channels || []).slice(0, 5000)) {
+        const channelId = String(channel.channelId || channel.id || "").trim();
+        const title = String(channel.title || channel.channel || "").trim();
+        if (!channelId && !title) continue;
+        const id = `takeout-channel:${channelId || normalizedText(title)}`;
+        insert("subscribe", { id, title: title || channelId, channel: title || channelId, channelId });
+      }
+      await this.persist();
+      return { importedSignals: imported };
     }
     getProfile() { return safeClone(this.profile); }
   }
