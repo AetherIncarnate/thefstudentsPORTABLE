@@ -23,6 +23,7 @@
   const RANKING_WEIGHTS = {
     // Weights are relevance-first; exploration and feed-quality priors are bounded tie-breakers.
     home: { content: 0.16, longTerm: 0.28, session: 0.12, satisfaction: 0.14, exploration: 0.07, creator: 0.09, query: 0, freshness: 0.06, popularity: 0.02, durationFit: 0.03, novelty: 0.03 },
+    recommended: { content: 0.20, longTerm: 0.28, session: 0.07, satisfaction: 0.17, exploration: 0.12, creator: 0.09, query: 0, freshness: 0.03, popularity: 0.01, durationFit: 0.01, novelty: 0.08 },
     up_next: { content: 0.26, longTerm: 0.12, session: 0.23, satisfaction: 0.12, exploration: 0.04, creator: 0.08, query: 0, freshness: 0.03, popularity: 0.01, durationFit: 0.06, novelty: 0.05 },
     search: { content: 0.04, longTerm: 0.09, session: 0.02, satisfaction: 0.10, exploration: 0.02, creator: 0.04, query: 0.56, freshness: 0.03, popularity: 0.03, durationFit: 0.04, novelty: 0.03 },
     new_to_you: { content: 0.12, longTerm: 0.20, session: 0.10, satisfaction: 0.10, exploration: 0.20, creator: 0.08, query: 0, freshness: 0.08, popularity: 0.03, durationFit: 0.04, novelty: 0.05 }

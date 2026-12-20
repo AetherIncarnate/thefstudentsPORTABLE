@@ -62,6 +62,20 @@ test('Home follows long-term taste while Up Next follows the current video', asy
   assert.equal(upNext[0].id, 'space-next');
 });
 
+test('recommended surface ranks with its own personalized exploration profile', async () => {
+  const engine = new PortableRecommendationEngine({ random: () => 0.5 });
+  await engine.ready;
+  const history = [{ videoId: 'watched-space', title: 'NASA space telescope galaxy documentary', channel: 'Science', lastWatched: Date.now() - 10000, watchCount: 3, totalWatchSeconds: 300, completed: true }];
+  const results = engine.rank([
+    video('space-match', 'NASA space telescope galaxies documentary', 'Science'),
+    video('fresh-topic', 'Beginner woodworking hand tools guide', 'Maker'),
+    video('viral', 'Top viral prank challenge', 'BigCreator')
+  ], { surface: 'recommended', history });
+  assert.equal(results[0].id, 'space-match');
+  assert.equal(results[0].recommendationSurface, 'recommended');
+  assert.ok(results.every(row => row.recommendationBreakdown.thompsonExplorationBonus >= 0));
+});
+
 test('completed or explicitly skipped videos are excluded from recommendation results', async () => {
   const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: localStorageMock() }), random: () => 0.5 });
   await engine.ready;
