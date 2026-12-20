@@ -278,8 +278,7 @@
   }
   async function parseGoogleTakeout(input) {
     const data = { history: [], channels: [], comments: [], liveChats: [], music: [], likes: [], later: [], searches: [], playables: [], playlists: [], shopping: [], supportIssues: [], creatorDemographics: [], children: [], videoMetadata: [], videos: [] };
-    const counts = {}, warnings = [], playlistByName = new Map(); let filesRead = 0, filteredOldHistory = 0;
-    const currentYear = new Date().getFullYear();
+    const counts = {}, warnings = [], playlistByName = new Map(); let filesRead = 0;
     const push = (key, value) => {
       const limit = key === "comments" ? MAX_IMPORTED_COMMENTS : MAX_RECORDS_PER_CATEGORY;
       if (!data[key]) return;
@@ -290,10 +289,6 @@
     };
     const processRecord = (category, row) => {
       if (!row || typeof row !== "object") return false;
-      if (category === "history" || category === "children") {
-        const watchedAt = timestampOf(row);
-        if (watchedAt && new Date(watchedAt).getFullYear() !== currentYear) { filteredOldHistory++; return false; }
-      }
       if (category === "channels") {
         const channelId = String(findValue(row, ["channelid", "channel_id", "id"]) || "").trim();
         const title = String(findValue(row, ["channeltitle", "channel", "title", "name"]) || "").trim();
@@ -396,7 +391,6 @@
       if ((counts[key] || 0) > MAX_RECORDS_PER_CATEGORY) warnings.push(`Kept the ${MAX_RECORDS_PER_CATEGORY.toLocaleString()} most recent ${key === "history" ? "watch-history entries" : "search-history entries"}.`);
       counts[key] = Math.min(counts[key] || 0, MAX_RECORDS_PER_CATEGORY);
     }
-    if (filteredOldHistory) warnings.push(`Ignored ${filteredOldHistory} watch-history entries older than ${currentYear}.`);
     const videosFound = ["history", "children", "music", "likes", "later", "playables", "videos", "videoMetadata"].reduce((sum, key) => sum + data[key].length, 0);
     return { data, report: { filesRead, categoryCounts: counts, videosFound, warnings, importedAt: Date.now() } };
   }
