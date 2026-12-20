@@ -61,15 +61,15 @@ test('reads a compressed Takeout ZIP fully locally', async () => {
   assert.deepEqual(parsed.data.history.map(row => row.title), ['Space', 'another video']);
 });
 
-test('keeps only current-year watch history while retaining other Takeout records', async () => {
+test('retains older watch history when trimming imported records', async () => {
   const year = new Date().getFullYear();
   const rows = [
     { title: 'Watched this year', titleUrl: 'https://www.youtube.com/watch?v=abcdefghijk', time: `${year}-02-04T10:00:00Z` },
     { title: 'Watched last year', titleUrl: 'https://www.youtube.com/watch?v=bcdefghijkl', time: `${year - 1}-12-20T10:00:00Z` }
   ];
   const parsed = await parseGoogleTakeout([{ name: 'YouTube/history/watch-history.json', content: JSON.stringify(rows) }]);
-  assert.deepEqual(parsed.data.history.map(row => row.id), ['abcdefghijk']);
-  assert.equal(parsed.report.categoryCounts.history, 1);
+  assert.deepEqual(parsed.data.history.map(row => row.id), ['abcdefghijk', 'bcdefghijkl']);
+  assert.equal(parsed.report.categoryCounts.history, 2);
 });
 
 test('trims watch and search history to the most recent records', async () => {
