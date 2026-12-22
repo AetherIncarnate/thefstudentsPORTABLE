@@ -76,6 +76,20 @@ test('recommended surface ranks with its own personalized exploration profile', 
   assert.ok(results.every(row => row.recommendationBreakdown.thompsonExplorationBonus >= 0));
 });
 
+test('short hover previews are recorded as low-confidence positive recommendation signals', async () => {
+  const engine = new PortableRecommendationEngine({ random: () => 0.5 });
+  await engine.ready;
+  const previewed = video('previewed-video', 'Acoustic guitar folk music tutorial', 'preview-creator');
+  await engine.record('preview', previewed, { watchSeconds: 2.5, surface: 'hover_preview' });
+  assert.equal(engine.getProfile().events.at(-1).watchSeconds, 2.5);
+  assert.equal(engine.getProfile().events.at(-1).surface, 'hover_preview');
+  const results = engine.rank([
+    video('match-preview', 'Acoustic guitar folk song lesson', 'preview-creator'),
+    video('unrelated-preview', 'Deep sea submarines and coral reefs', 'ocean-creator')
+  ], { surface: 'home' });
+  assert.equal(results[0].id, 'match-preview');
+});
+
 test('completed or explicitly skipped videos are excluded from recommendation results', async () => {
   const engine = new PortableRecommendationEngine({ store: new BrowserProfileStore({ localStorage: localStorageMock() }), random: () => 0.5 });
   await engine.ready;
