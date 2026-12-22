@@ -421,9 +421,9 @@
         const item = this.profile.catalog[event.videoId]; if (!item) continue;
         const ageDays = Math.max(0, (now - Number(event.at || now)) / DAY), decay = Math.exp(-ageDays / (event.type === "like" ? 120 : 45));
         const seconds = Math.max(0, Number(event.watchSeconds) || 0);
-        if (["heartbeat", "complete", "like", "click", "subscribe"].includes(event.type)) {
+        if (["heartbeat", "complete", "like", "click", "subscribe", "preview"].includes(event.type)) {
           const weight = event.type === "like" ? 2.2 : event.type === "complete" ? 1.65
-            : event.type === "subscribe" ? 1.25 : event.type === "heartbeat" ? 0.35 + 0.65 * Math.min(1, seconds / 90) : 0.12;
+            : event.type === "subscribe" ? 1.25 : event.type === "preview" ? 0.12 + 0.28 * Math.min(1, seconds / 4) : event.type === "heartbeat" ? 0.35 + 0.65 * Math.min(1, seconds / 90) : 0.12;
           mergeSignal(positiveById, item, weight * decay, event.type);
         }
         if (["skip", "bounce", "not_interested", "dislike"].includes(event.type)) {
